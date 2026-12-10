@@ -951,6 +951,9 @@ class WebAppServer:
         self._port = port
         self._bot_token = bot_token
         self._runner: object | None = None
+        self.bot_connected: bool = False
+        self.bot_username: str = ""
+        self.last_bot_error: str = ""
 
     async def start(self) -> None:
         if web is None:
@@ -980,7 +983,14 @@ class WebAppServer:
             self._runner = None
 
     async def _handle_health(self, _request: web.Request) -> web.Response:
-        return web.json_response({"status": "ok"})
+        return web.json_response(
+            {
+                "status": "ok",
+                "bot_connected": self.bot_connected,
+                "bot_username": self.bot_username,
+                "last_bot_error": self.last_bot_error,
+            }
+        )
 
     async def _handle_miniapp_home(self, _request: web.Request) -> web.Response:
         return web.Response(text=_render_miniapp_home_html(), content_type="text/html")

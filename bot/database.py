@@ -686,6 +686,23 @@ class Database:
         return self._doc_to_payment(doc) if doc else None
 
     # ------------------------------------------------------------------
+    # Telethon StringSession Persistence (survives Render/Koyeb restarts)
+    # ------------------------------------------------------------------
+
+    async def get_telethon_session(self) -> str:
+        doc = await self.db.sessions.find_one({"_id": "telethon_bot"})
+        return str(doc.get("session") or "") if doc else ""
+
+    async def save_telethon_session(self, session_str: str) -> None:
+        if not session_str:
+            return
+        await self.db.sessions.update_one(
+            {"_id": "telethon_bot"},
+            {"$set": {"session": session_str, "updated_at": _utc_now()}},
+            upsert=True,
+        )
+
+    # ------------------------------------------------------------------
     # Aggregated Statistics
     # ------------------------------------------------------------------
 

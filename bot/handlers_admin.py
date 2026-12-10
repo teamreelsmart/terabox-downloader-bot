@@ -346,7 +346,7 @@ async def _run_broadcast(
 def register_admin_handlers(client: Any, state: AppState) -> None:
     """Register admin panel commands, callbacks, and payment approvals."""
 
-    @client.on(events.NewMessage(pattern=r"^/cancel(?:\s|$)"))
+    @client.on(events.NewMessage(pattern=r"^/cancel(?:@\w+)?(?:\s|$)"))
     async def cmd_cancel_admin(event: Any) -> None:
         if not _is_admin(state, event.sender_id):
             return
@@ -360,8 +360,9 @@ def register_admin_handlers(client: Any, state: AppState) -> None:
             )
             raise events.StopPropagation
 
-    @client.on(events.NewMessage(pattern=r"^/admin(?:\s|$)"))
+    @client.on(events.NewMessage(pattern=r"^/admin(?:@\w+)?(?:\s|$)"))
     async def cmd_admin(event: Any) -> None:
+        logger.info("Command /admin from sender_id=%s", event.sender_id)
         if not _is_admin(state, event.sender_id):
             return
         state.admin_prompts.pop(event.sender_id, None)

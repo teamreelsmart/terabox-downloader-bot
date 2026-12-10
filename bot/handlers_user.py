@@ -727,7 +727,7 @@ async def _process_single_file(
 def register_user_handlers(client: Any, state: AppState) -> None:
     """Register user commands, profile/language, QR payment, previews & downloads."""
 
-    @client.on(events.NewMessage(pattern=r"^/cancel(?:\s|$)"))
+    @client.on(events.NewMessage(pattern=r"^/cancel(?:@\w+)?(?:\s|$)"))
     async def cmd_cancel_user(event: Any) -> None:
         prompt = state.user_prompts.pop(event.sender_id, None)
         if prompt:
@@ -740,8 +740,9 @@ def register_user_handlers(client: Any, state: AppState) -> None:
             )
             raise events.StopPropagation
 
-    @client.on(events.NewMessage(pattern=r"^/start(?:\s|$)"))
+    @client.on(events.NewMessage(pattern=r"^/start(?:@\w+)?(?:\s|$)"))
     async def cmd_start(event: Any) -> None:
+        logger.info("Command /start from sender_id=%s", event.sender_id)
         sender = await event.get_sender()
         user = await state.db.upsert_user(
             event.sender_id,
@@ -777,8 +778,9 @@ def register_user_handlers(client: Any, state: AppState) -> None:
             event.chat_id, text, buttons=buttons, reply_to_message_id=event.id
         )
 
-    @client.on(events.NewMessage(pattern=r"^/(?:profile|myplan|status)(?:\s|$)"))
+    @client.on(events.NewMessage(pattern=r"^/(?:profile|myplan|status)(?:@\w+)?(?:\s|$)"))
     async def cmd_profile(event: Any) -> None:
+        logger.info("Command /profile from sender_id=%s", event.sender_id)
         sender = await event.get_sender()
         user = await state.db.upsert_user(
             event.sender_id,
@@ -791,8 +793,9 @@ def register_user_handlers(client: Any, state: AppState) -> None:
             event.chat_id, text, buttons=buttons, reply_to_message_id=event.id
         )
 
-    @client.on(events.NewMessage(pattern=r"^/(?:language|lang)(?:\s|$)"))
+    @client.on(events.NewMessage(pattern=r"^/(?:language|lang)(?:@\w+)?(?:\s|$)"))
     async def cmd_language(event: Any) -> None:
+        logger.info("Command /language from sender_id=%s", event.sender_id)
         user = await state.db.upsert_user(event.sender_id)
         text = (
             f"🌐 <b>{small_caps('Select Language')}</b>\n\n"
@@ -809,8 +812,9 @@ def register_user_handlers(client: Any, state: AppState) -> None:
             event.chat_id, text, buttons=buttons, reply_to_message_id=event.id
         )
 
-    @client.on(events.NewMessage(pattern=r"^/premium(?:\s|$)"))
+    @client.on(events.NewMessage(pattern=r"^/premium(?:@\w+)?(?:\s|$)"))
     async def cmd_premium(event: Any) -> None:
+        logger.info("Command /premium from sender_id=%s", event.sender_id)
         sender = await event.get_sender()
         user = await state.db.upsert_user(
             event.sender_id,
