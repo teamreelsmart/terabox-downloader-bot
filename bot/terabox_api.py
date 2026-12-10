@@ -59,26 +59,32 @@ def extract_terabox_url(text: str) -> str | None:
     return match.group(0).rstrip(".,);!?")
 
 
-def pick_lowest_quality_stream(
+def sort_stream_qualities(
     fast_stream_url: dict[str, str] | None,
-) -> tuple[str, str] | None:
-    """Return (quality_label, stream_url) for the lowest available stream quality."""
+) -> list[tuple[str, str]]:
+    """Return (quality_label, stream_url) pairs sorted from lowest to highest quality."""
     if not fast_stream_url:
-        return None
+        return []
 
     valid_items = [
         (str(k).strip(), str(v).strip())
         for k, v in fast_stream_url.items()
         if isinstance(v, str) and v.strip()
     ]
-    if not valid_items:
-        return None
 
     def _sort_key(item: tuple[str, str]) -> tuple[int, str]:
         digits = "".join(ch for ch in item[0] if ch.isdigit())
         return (int(digits) if digits else 99999, item[0].lower())
 
-    return min(valid_items, key=_sort_key)
+    return sorted(valid_items, key=_sort_key)
+
+
+def pick_lowest_quality_stream(
+    fast_stream_url: dict[str, str] | None,
+) -> tuple[str, str] | None:
+    """Return (quality_label, stream_url) for the lowest available stream quality."""
+    items = sort_stream_qualities(fast_stream_url)
+    return items[0] if items else None
 
 
 def parse_terabox_response(data: dict[str, Any]) -> TeraBoxResponse:

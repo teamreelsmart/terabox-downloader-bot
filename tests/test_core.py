@@ -10,6 +10,7 @@ from bot.bot_api import btn_cb, btn_webapp, strip_button_styles
 from bot.config import load_config
 from bot.downloader import sanitize_filename
 from bot.fonts import render_file_caption, small_caps
+from bot.i18n import normalize_lang, t
 from bot.progress import format_bytes, format_duration, render_progress_bar
 from bot.qr_payment import build_upi_uri
 from bot.terabox_api import (
@@ -17,6 +18,7 @@ from bot.terabox_api import (
     extract_terabox_url,
     parse_terabox_response,
     pick_lowest_quality_stream,
+    sort_stream_qualities,
 )
 
 SAMPLE_RESPONSE = {
@@ -153,6 +155,19 @@ class TestCoreLogic(unittest.TestCase):
         self.assertEqual(cfg.admin_ids, frozenset({111, 222}))
         self.assertEqual(cfg.public_base_url, "https://mybot.onrender.com")
         self.assertEqual(cfg.port, 8080)
+
+    def test_i18n_and_quality_sorting(self) -> None:
+        self.assertEqual(normalize_lang("en"), "en")
+        self.assertEqual(normalize_lang("unknown"), "hinglish")
+        self.assertIn("Profile", t("en", "btn_profile"))
+        self.assertIn("Profile", t("hinglish", "btn_profile"))
+        self.assertIn("English", t("hinglish", "btn_switch_lang"))
+        self.assertIn("Hinglish", t("en", "btn_switch_lang"))
+
+        sorted_qs = sort_stream_qualities(
+            {"1080p": "u3", "360p": "u1", "720p": "u2"}
+        )
+        self.assertEqual([q for q, _ in sorted_qs], ["360p", "720p", "1080p"])
 
 
 if __name__ == "__main__":

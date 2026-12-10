@@ -99,6 +99,20 @@ async def download_thumbnail(
     timeout_seconds: int = 20,
 ) -> Path | None:
     """Download a thumbnail image; return None instead of raising on minor errors."""
+    data = await fetch_bytes(url, timeout_seconds=timeout_seconds)
+    if not data:
+        return None
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    dest_path.write_bytes(data)
+    return dest_path
+
+
+async def fetch_bytes(
+    url: str,
+    timeout_seconds: int = 20,
+    max_bytes: int = 5 * 1024 * 1024,
+) -> bytes | None:
+    """Fetch small binary assets (like thumbnails) into memory."""
     if aiohttp is None or not url:
         return None
     timeout = aiohttp.ClientTimeout(total=timeout_seconds)
@@ -109,11 +123,11 @@ async def download_thumbnail(
             async with session.get(url, allow_redirects=True) as resp:
                 if resp.status >= 400:
                     return None
-                data = await resp.read()
-                if not data:
+                if resp.content_length and resp.content_length > max_bytes:
                     return None
-                dest_path.parent.mkdir(parents=True, exist_ok=True)
-                dest_path.write_bytes(data)
-                return dest_path
+                data = await resp.read()
+                if not data or len(data) > max_bytes:
+                    return None
+                return data
     except Exception:
         return None

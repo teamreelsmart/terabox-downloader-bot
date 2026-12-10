@@ -81,6 +81,7 @@ class UserRecord:
     last_reset_date: str
     total_downloads: int
     total_bytes: int
+    language: str = "hinglish"
 
 
 @dataclass
@@ -102,6 +103,11 @@ class StreamTokenRecord:
     title: str
     quality: str
     stream_url: str
+    streams: dict[str, str]
+    subtitle_url: str | None
+    size_label: str
+    duration: str | None
+    is_limit_stream: bool
     thumbnail: str | None
     expires_at: datetime
 
@@ -229,6 +235,9 @@ class Database:
     # ------------------------------------------------------------------
 
     def _doc_to_user(self, doc: dict[str, Any]) -> UserRecord:
+        lang = str(doc.get("language") or "hinglish")
+        if lang not in ("hinglish", "en"):
+            lang = "hinglish"
         return UserRecord(
             user_id=int(doc["_id"]),
             username=doc.get("username"),
@@ -240,6 +249,7 @@ class Database:
             last_reset_date=str(doc.get("last_reset_date") or _today_str()),
             total_downloads=int(doc.get("total_downloads", 0)),
             total_bytes=int(doc.get("total_bytes", 0)),
+            language=lang,
         )
 
     async def _refresh_user_doc(self, doc: dict[str, Any]) -> UserRecord:
@@ -291,6 +301,7 @@ class Database:
                     "last_reset_date": today,
                     "total_downloads": 0,
                     "total_bytes": 0,
+                    "language": "hinglish",
                     "created_at": now,
                 },
             },
@@ -361,6 +372,16 @@ class Database:
             {"_id": user_id},
             {"$set": {"is_banned": bool(banned), "updated_at": _utc_now()}},
         )
+
+    async def set_user_language(self, user_id: int, language: str) -> UserRecord:
+        lang = language if language in ("hinglish", "en") else "hinglish"
+        await self.upsert_user(user_id)
+        doc = await self.db.users.find_one_and_update(
+            {"_id": user_id},
+            {"$set": {"language": lang, "updated_at": _utc_now()}},
+            return_document=ReturnDocument.AFTER,
+        )
+        return self._doc_to_user(doc)
 
     async def get_all_non_banned_user_ids(self) -> list[int]:
         cursor = self.db.users.find({"is_banned": {"$ne": True}}, {"_id": 1})
@@ -481,10 +502,16 @@ class Database:
         title: str,
         quality: str,
         stream_url: str,
+        streams: dict[str, str] | None = None,
+        subtitle_url: str | None = None,
+        size_label: str = "",
+        duration: str | None = None,
+        is_limit_stream: bool = True,
         thumbnail: str | None = None,
         ttl_hours: int = 6,
     ) -> str:
         token = uuid4().hex[:16]
+        stream_map = streams if streams else {quality: stream_url}
         await self.db.stream_tokens.insert_one(
             {
                 "_id": token,
@@ -492,6 +519,11 @@ class Database:
                 "title": title,
                 "quality": quality,
                 "stream_url": stream_url,
+                "streams": stream_map,
+                "subtitle_url": subtitle_url,
+                "size_label": size_label,
+                "duration": duration,
+                "is_limit_stream": is_limit_stream,
                 "thumbnail": thumbnail,
                 "expires_at": _utc_now() + timedelta(hours=ttl_hours),
             }
@@ -505,12 +537,25 @@ class Database:
         expires_at = _ensure_utc(doc.get("expires_at")) or _utc_now()
         if expires_at <= _utc_now():
             return None
+        quality = str(doc["quality"])
+        stream_url = str(doc["stream_url"])
+        raw_streams = doc.get("streams")
+        streams = (
+            {str(k): str(v) for k, v in raw_streams.items() if isinstance(v, str)}
+            if isinstance(raw_streams, dict) and raw_streams
+            else {quality: stream_url}
+        )
         return StreamTokenRecord(
             token=str(doc["_id"]),
             user_id=int(doc["user_id"]),
             title=str(doc["title"]),
-            quality=str(doc["quality"]),
-            stream_url=str(doc["stream_url"]),
+            quality=quality,
+            stream_url=stream_url,
+            streams=streams,
+            subtitle_url=doc.get("subtitle_url"),
+            size_label=str(doc.get("size_label") or ""),
+            duration=doc.get("duration"),
+            is_limit_stream=bool(doc.get("is_limit_stream", True)),
             thumbnail=doc.get("thumbnail"),
             expires_at=expires_at,
         )

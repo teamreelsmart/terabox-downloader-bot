@@ -4,6 +4,9 @@ A feature-rich Telegram bot built with **Telethon (MTProto up to 2 GB uploads)**
 
 ## Key Features
 - **Coloured Inline Buttons & Edit-First UX**: Uses Telegram Bot API 9.4 `style` (`primary`, `success`, `danger`) and edits existing messages instead of spamming chat.
+- **Bilingual UI (English & Hinglish)** + **My Profile**: Users can view their profile, quota, total downloads, and switch between **English** and **Hinglish** anytime from `👤 My Profile` or `/language`.
+- **Thumbnail & File Preview Before Download**: Sending a TeraBox link shows the thumbnail, file name, size, duration, and available stream qualities first, with `⬇️ Download File` and `▶️ Watch in Mini App` buttons.
+- **Upgraded Cinema Mini App Player**: Glassmorphic dark UI with quality switcher pills, speed control, -10s/+10s seek, PiP, subtitle support, and **⛶ Full Size** mode.
 - **2 GB Uploads & Streamable Videos**: Downloads TeraBox files to ephemeral storage with live progress bars, prepares `+faststart` MP4 & JPEG thumbnails via `ffmpeg`/`ffprobe`, and always auto-deletes temporary server files.
 - **xAPIverse Multi-API-Key Manager** (`/admin`): Add multiple `xAPIverse-Key` accounts, view monthly (`YYYY-MM`) request counts and `free_credits_remaining`, and keep **1 key ON** at a time.
 - **Live Admin Customization (`/admin` → Customize Bot)**:
@@ -60,7 +63,8 @@ A feature-rich Telegram bot built with **Telethon (MTProto up to 2 GB uploads)**
 ## Commands
 ### User Commands
 - `/start` — Open main menu
-- `/myplan` or `/status` — View plan, daily quota, and stats
+- `/profile` (or `/myplan`, `/status`) — View profile, plan, daily quota, and switch language
+- `/language` — Switch between English and Hinglish
 - `/premium` — View ₹50 / 1 Month plan and buy via UPI QR
 - `/cancel` — Cancel current prompt
 

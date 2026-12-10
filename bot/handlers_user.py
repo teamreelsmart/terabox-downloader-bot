@@ -1,4 +1,4 @@
-"""User handlers: edit-first menus, UPI QR payments, Mini App stream, download/upload."""
+"""User handlers: profile, bilingual UI, thumbnail previews, UPI QR, Mini App, download."""
 
 from __future__ import annotations
 
@@ -15,10 +15,17 @@ from telethon.tl.types import DocumentAttributeVideo
 
 from bot.bot_api import btn_cb, btn_url, btn_webapp
 from bot.database import BotSettings, UserRecord
-from bot.downloader import DownloadError, download_file, download_thumbnail
+from bot.downloader import (
+    DownloadError,
+    download_file,
+    download_thumbnail,
+    fetch_bytes,
+)
 from bot.fonts import render_file_caption, small_caps
 from bot.force_join import build_force_join_prompt, get_missing_channels
+from bot.i18n import t
 from bot.media import (
+    convert_image_to_jpeg_bytes,
     is_video_file,
     prepare_streamable_video,
     prepare_thumbnail,
@@ -33,6 +40,7 @@ from bot.terabox_api import (
     extract_terabox_url,
     fetch_terabox_files,
     pick_lowest_quality_stream,
+    sort_stream_qualities,
 )
 
 logger = logging.getLogger(__name__)
@@ -58,6 +66,10 @@ def _format_autodel_label(seconds: int) -> str:
     return f"{seconds} second(s)"
 
 
+def _sorted_stream_qualities(streams: dict[str, str]) -> list[str]:
+    return [q for q, _ in sort_stream_qualities(streams)]
+
+
 async def _schedule_telegram_delete(
     client: Any, chat_id: int, message_id: int, delay_seconds: int
 ) -> None:
@@ -71,22 +83,18 @@ async def _schedule_telegram_delete(
 def _build_home_view(
     settings: BotSettings, user: UserRecord
 ) -> tuple[str, list[list[dict[str, Any]]]]:
+    lang = user.language
     daily_limit, max_bytes = _plan_limits(settings, user)
     if user.is_premium:
-        plan_line = "💎 <b>ᴘʟᴀɴ:</b> Premium (Unlimited / day)"
+        plan_line = t(lang, "plan_premium_line")
     else:
-        plan_line = (
-            f"🆓 <b>ᴘʟᴀɴ:</b> Free ({user.daily_count}/{daily_limit} used today)"
-        )
+        plan_line = t(lang, "plan_free_line", used=user.daily_count, limit=daily_limit)
 
     header = f"⚡ <b>{small_caps('TeraBox Downloader Bot')}</b>"
     body = (
         settings.welcome_text.strip()
         if settings.welcome_text.strip()
-        else (
-            "Koi bhi <b>TeraBox link</b> send karein — main file server par "
-            "download karke streamable format me aapko bhej doonga."
-        )
+        else t(lang, "welcome_default")
     )
 
     text = (
@@ -94,31 +102,86 @@ def _build_home_view(
         "━━━━━━━━━━━━━━━━━━━━\n"
         f"{body}\n\n"
         f"{plan_line}\n"
-        f"📦 <b>ᴍᴀx ꜰɪʟᴇ ꜱɪᴢᴇ:</b> {format_bytes(max_bytes)}"
+        f"{t(lang, 'max_size_line', size=format_bytes(max_bytes))}"
     )
 
     buttons: list[list[dict[str, Any]]] = [
         [
             btn_cb(
-                f"💎 Premium (₹{settings.premium_price_inr})",
+                t(lang, "btn_premium", price=settings.premium_price_inr),
                 "prem:view",
                 style="success",
             ),
-            btn_cb("📊 My Plan", "usr:plan", style="primary"),
+            btn_cb(t(lang, "btn_profile"), "usr:profile", style="primary"),
         ]
     ]
-    second_row: list[dict[str, Any]] = [btn_cb("❓ How to Use", "usr:help")]
+    second_row: list[dict[str, Any]] = [btn_cb(t(lang, "btn_help"), "usr:help")]
     if settings.support_url:
         second_row.append(
-            btn_url("🆘 Support", settings.support_url, style="primary")
+            btn_url(t(lang, "btn_support"), settings.support_url, style="primary")
         )
     buttons.append(second_row)
+    return text, buttons
+
+
+def _build_profile_view(
+    settings: BotSettings, user: UserRecord
+) -> tuple[str, list[list[dict[str, Any]]]]:
+    lang = user.language
+    daily_limit, max_bytes = _plan_limits(settings, user)
+    if user.is_premium:
+        expiry = (
+            user.premium_until.strftime("%Y-%m-%d")
+            if user.premium_until
+            else "Lifetime"
+        )
+        quota_str = "♾ Unlimited"
+        plan_str = f"💎 Premium ({expiry})"
+    else:
+        remaining = max(0, (daily_limit or 0) - user.daily_count)
+        quota_str = f"{remaining} / {daily_limit}"
+        plan_str = "🆓 Free"
+
+    target_lang = "en" if lang == "hinglish" else "hinglish"
+    text = (
+        f"👤 <b>{small_caps(t(lang, 'profile_title'))}</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        + t(
+            lang,
+            "profile_body",
+            user_id=user.user_id,
+            name=escape(user.first_name or "-"),
+            username=f"@{escape(user.username)}" if user.username else "-",
+            lang_label=t(lang, "profile_lang_name"),
+            plan_str=plan_str,
+            quota_str=quota_str,
+            max_size=format_bytes(max_bytes),
+            total_dl=user.total_downloads,
+            total_data=format_bytes(user.total_bytes),
+        )
+    )
+    buttons = [
+        [
+            btn_cb(
+                t(lang, "btn_upgrade", price=settings.premium_price_inr),
+                "prem:view",
+                style="success",
+            ),
+            btn_cb(
+                t(lang, "btn_switch_lang"),
+                f"usr:lang:{target_lang}",
+                style="primary",
+            ),
+        ],
+        [btn_cb(t(lang, "btn_back"), "usr:home")],
+    ]
     return text, buttons
 
 
 def _build_premium_view(
     settings: BotSettings, user: UserRecord
 ) -> tuple[str, list[list[dict[str, Any]]]]:
+    lang = user.language
     if user.is_premium:
         expiry = (
             user.premium_until.strftime("%Y-%m-%d")
@@ -128,34 +191,36 @@ def _build_premium_view(
         text = (
             f"💎 <b>{small_caps('Your Premium Plan')}</b>\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
-            "✅ Aapka <b>Premium Plan</b> already active hai!\n"
-            f"📅 <b>Valid Till:</b> {expiry}\n"
-            f"📦 <b>Max File Size:</b> {format_bytes(settings.premium_max_file_size_bytes)}\n"
-            "♾ <b>Daily Limit:</b> Unlimited"
+            + t(
+                lang,
+                "premium_already",
+                expiry=expiry,
+                max_size=format_bytes(settings.premium_max_file_size_bytes),
+            )
         )
-        buttons = [[btn_cb("⬅️ Back", "usr:home")]]
+        buttons = [[btn_cb(t(lang, "btn_back"), "usr:home")]]
         return text, buttons
 
     text = (
         f"💎 <b>{small_caps('Premium Plan')} — ₹{settings.premium_price_inr} / {settings.premium_days} Days</b>\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
-        "✨ <b>Benefits:</b>\n"
-        "• ♾ <b>Unlimited</b> daily TeraBox downloads\n"
-        f"• 📦 Up to <b>{format_bytes(settings.premium_max_file_size_bytes)}</b> per file\n"
-        "• ⚡ Priority fast server processing\n"
-        "• 🎬 Full HD streamable video + thumbnail\n\n"
-        f"💰 <b>Price:</b> ₹{settings.premium_price_inr} for {settings.premium_days} days (1 Month)\n"
-        "👇 Buy karne ke liye neeche <b>Buy Now</b> par click karein."
+        + t(
+            lang,
+            "premium_offer",
+            max_size=format_bytes(settings.premium_max_file_size_bytes),
+            price=settings.premium_price_inr,
+            days=settings.premium_days,
+        )
     )
     buttons = [
         [
             btn_cb(
-                f"💳 Buy Now (₹{settings.premium_price_inr})",
+                t(lang, "btn_buy_now", price=settings.premium_price_inr),
                 "prem:buy",
                 style="success",
             )
         ],
-        [btn_cb("⬅️ Back", "usr:home")],
+        [btn_cb(t(lang, "btn_back"), "usr:home")],
     ]
     return text, buttons
 
@@ -163,10 +228,11 @@ def _build_premium_view(
 async def _build_limit_reached_response(
     state: AppState,
     settings: BotSettings,
-    user_id: int,
+    user: UserRecord,
     tb_file: TeraBoxFile,
 ) -> tuple[str, list[list[dict[str, Any]]]]:
     """Build daily-limit-ended card with lowest quality Mini App stream option."""
+    lang = user.language
     lowest = pick_lowest_quality_stream(tb_file.fast_stream_url)
     buttons: list[list[dict[str, Any]]] = []
 
@@ -176,55 +242,198 @@ async def _build_limit_reached_response(
         base_url = state.config.public_base_url
         if base_url.startswith("https://"):
             token = await state.db.create_stream_token(
-                user_id=user_id,
+                user_id=user.user_id,
                 title=tb_file.name,
                 quality=quality,
                 stream_url=stream_url,
+                streams={quality: stream_url},
+                subtitle_url=tb_file.subtitle_url,
+                size_label=tb_file.size_formatted or format_bytes(tb_file.size),
+                duration=tb_file.duration,
+                is_limit_stream=True,
                 thumbnail=tb_file.thumbnail,
             )
             player_url = f"{base_url}/miniapp/player?token={token}"
             buttons.append(
                 [
                     btn_webapp(
-                        f"▶️ Play {quality} in Mini App",
+                        t(lang, "btn_watch_low_miniapp", quality=quality),
                         player_url,
                         style="primary",
                     )
                 ]
             )
-            stream_note = (
-                f"\n\n🎬 <b>Free Stream Available ({escape(quality)}):</b>\n"
-                "Neeche button dabakar aap lowest quality video Mini App me play kar sakte hain."
-            )
+            stream_note = t(lang, "limit_stream_note", quality=escape(quality))
         else:
-            stream_note = (
-                f"\n\n🎬 Lowest quality stream (<b>{escape(quality)}</b>) ready hai, "
-                "lekin Mini App ke liye server par HTTPS <code>PUBLIC_BASE_URL</code> set hona zaroori hai."
-            )
+            stream_note = t(lang, "limit_no_https", quality=escape(quality))
 
     buttons.append(
         [
             btn_cb(
-                f"💎 Upgrade to Premium (₹{settings.premium_price_inr})",
+                t(lang, "btn_upgrade", price=settings.premium_price_inr),
                 "prem:view",
                 style="success",
             )
         ]
     )
 
-    text = (
-        f"⚠️ <b>{small_caps('Daily Download Limit Reached')}</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        f"Aapki aaj ki Free download limit (<b>{settings.free_daily_limit} files/day</b>) khatam ho chuki hai.\n"
-        f"📄 <b>File:</b> <code>{escape(tb_file.name)}</code>"
-        f"{stream_note}\n\n"
-        f"♾ Unlimited downloads ke liye <b>₹{settings.premium_price_inr} / {settings.premium_days} Days</b> Premium lein!"
+    text = t(
+        lang,
+        "limit_reached_msg",
+        title=small_caps("Daily Download Limit Reached"),
+        limit=settings.free_daily_limit,
+        name=escape(tb_file.name),
+        stream_note=stream_note,
+        price=settings.premium_price_inr,
+        days=settings.premium_days,
     )
     return text, buttons
 
 
+async def _send_file_preview(
+    state: AppState,
+    chat_id: int,
+    user: UserRecord,
+    settings: BotSettings,
+    token: str,
+    idx: int,
+    tb_file: TeraBoxFile,
+    *,
+    replace_message_id: int | None = None,
+    show_back_to_folder: bool = False,
+) -> None:
+    """Send rich file preview (thumbnail + details + Download / Mini App buttons)."""
+    lang = user.language
+    daily_limit, max_bytes = _plan_limits(settings, user)
+    size_str = tb_file.size_formatted or format_bytes(tb_file.size)
+    stream_qualities = _sorted_stream_qualities(tb_file.fast_stream_url)
+    qualities_str = ", ".join(stream_qualities) if stream_qualities else "N/A"
+
+    limit_reached = daily_limit is not None and user.daily_count >= daily_limit
+    if user.is_premium:
+        quota_status = "💎 Unlimited"
+    elif limit_reached:
+        quota_status = t(
+            lang, "limit_reached_badge", used=user.daily_count, limit=daily_limit
+        )
+    else:
+        left = max(0, (daily_limit or 0) - user.daily_count)
+        quota_status = f"🆓 {left}/{daily_limit} left today"
+
+    caption = t(
+        lang,
+        "preview_card",
+        name=escape(tb_file.name),
+        size=escape(size_str),
+        quality=escape(tb_file.quality or "HD"),
+        stream_qualities=escape(qualities_str),
+        duration=escape(tb_file.duration or "N/A"),
+        quota_status=quota_status,
+    )
+
+    buttons: list[list[dict[str, Any]]] = []
+    action_row: list[dict[str, Any]] = []
+
+    if limit_reached:
+        action_row.append(
+            btn_cb(
+                t(lang, "btn_upgrade", price=settings.premium_price_inr),
+                "prem:view",
+                style="success",
+            )
+        )
+    elif tb_file.size > max_bytes or tb_file.size > TELEGRAM_HARD_MAX_BYTES:
+        action_row.append(
+            btn_cb(
+                t(lang, "btn_upgrade", price=settings.premium_price_inr),
+                "prem:view",
+                style="success",
+            )
+        )
+    else:
+        action_row.append(
+            btn_cb(t(lang, "btn_download"), f"dl:one:{token}:{idx}", style="success")
+        )
+
+    base_url = state.config.public_base_url
+    if base_url.startswith("https://") and tb_file.fast_stream_url:
+        if limit_reached:
+            lowest = pick_lowest_quality_stream(tb_file.fast_stream_url)
+            if lowest:
+                q_low, u_low = lowest
+                st_token = await state.db.create_stream_token(
+                    user_id=user.user_id,
+                    title=tb_file.name,
+                    quality=q_low,
+                    stream_url=u_low,
+                    streams={q_low: u_low},
+                    subtitle_url=tb_file.subtitle_url,
+                    size_label=size_str,
+                    duration=tb_file.duration,
+                    is_limit_stream=True,
+                    thumbnail=tb_file.thumbnail,
+                )
+                action_row.append(
+                    btn_webapp(
+                        t(lang, "btn_watch_low_miniapp", quality=q_low),
+                        f"{base_url}/miniapp/player?token={st_token}",
+                        style="primary",
+                    )
+                )
+        else:
+            sorted_qs = _sorted_stream_qualities(tb_file.fast_stream_url)
+            default_q = sorted_qs[-1]
+            st_token = await state.db.create_stream_token(
+                user_id=user.user_id,
+                title=tb_file.name,
+                quality=default_q,
+                stream_url=tb_file.fast_stream_url[default_q],
+                streams=tb_file.fast_stream_url,
+                subtitle_url=tb_file.subtitle_url,
+                size_label=size_str,
+                duration=tb_file.duration,
+                is_limit_stream=False,
+                thumbnail=tb_file.thumbnail,
+            )
+            action_row.append(
+                btn_webapp(
+                    t(lang, "btn_watch_miniapp"),
+                    f"{base_url}/miniapp/player?token={st_token}",
+                    style="primary",
+                )
+            )
+
+    if action_row:
+        buttons.append(action_row)
+    if show_back_to_folder:
+        buttons.append([btn_cb(t(lang, "btn_back_folder"), f"dl:page:{token}:0")])
+
+    # Fetch thumbnail & convert .webp -> .jpg if available
+    thumb_jpg: bytes | None = None
+    if tb_file.thumbnail:
+        raw_thumb = await fetch_bytes(tb_file.thumbnail)
+        if raw_thumb:
+            thumb_jpg = await convert_image_to_jpeg_bytes(raw_thumb)
+
+    if thumb_jpg:
+        sent_id = await state.bot_api.send_photo(
+            chat_id=chat_id,
+            photo_bytes=thumb_jpg,
+            filename="preview.jpg",
+            caption=caption,
+            buttons=buttons,
+            replace_message_id=replace_message_id,
+        )
+        if sent_id is not None:
+            return
+
+    await state.bot_api.edit_or_send(
+        chat_id, caption, message_id=replace_message_id, buttons=buttons
+    )
+
+
 def _build_batch_view(
-    token: str, batch: PendingBatch, page: int = 0
+    lang: str, token: str, batch: PendingBatch, page: int = 0
 ) -> tuple[str, list[list[dict[str, Any]]]]:
     total = len(batch.files)
     total_pages = max(1, (total + FILES_PER_PAGE - 1) // FILES_PER_PAGE)
@@ -233,13 +442,13 @@ def _build_batch_view(
     end = min(total, start + FILES_PER_PAGE)
 
     lines = [
-        f"📁 <b>{small_caps('Folder / Multi-File Link')} ({total} files)</b>",
-        "Download karne ke liye file choose karein:\n",
+        f"📁 <b>{small_caps(t(lang, 'folder_title'))} ({total} files)</b>",
+        f"{t(lang, 'folder_hint')}\n",
     ]
     buttons: list[list[dict[str, Any]]] = [
         [
             btn_cb(
-                f"⬇️ Download All ({total} files)",
+                t(lang, "btn_download_all", count=total),
                 f"dl:all:{token}",
                 style="success",
             )
@@ -258,8 +467,8 @@ def _build_batch_view(
         buttons.append(
             [
                 btn_cb(
-                    f"📥 {idx + 1}. {short_name} ({size_label})",
-                    f"dl:one:{token}:{idx}",
+                    f"👁 {idx + 1}. {short_name} ({size_label})",
+                    f"dl:preview:{token}:{idx}",
                     style="primary",
                 )
             ]
@@ -291,17 +500,18 @@ async def _process_single_file(
     user = await state.db.get_user(user_id)
     if user is None:
         return False
+    lang = user.language
 
     if user.is_banned:
         await state.bot_api.edit_or_send(
-            chat_id, "🚫 Aapka account ban hai.", message_id=status_msg_id
+            chat_id, t(lang, "banned"), message_id=status_msg_id
         )
         return False
 
     daily_limit, max_bytes = _plan_limits(settings, user)
     if daily_limit is not None and user.daily_count >= daily_limit:
         lim_text, lim_buttons = await _build_limit_reached_response(
-            state, settings, user_id, tb_file
+            state, settings, user, tb_file
         )
         await state.bot_api.edit_or_send(
             chat_id, lim_text, message_id=status_msg_id, buttons=lim_buttons
@@ -311,7 +521,7 @@ async def _process_single_file(
     if tb_file.size > TELEGRAM_HARD_MAX_BYTES:
         await state.bot_api.edit_or_send(
             chat_id,
-            f"⚠️ Ye file <b>{format_bytes(tb_file.size)}</b> ki hai, jo Telegram ke 2 GB limit se badi hai.",
+            t(lang, "telegram_2gb_limit", file_size=format_bytes(tb_file.size)),
             message_id=status_msg_id,
         )
         return False
@@ -319,13 +529,18 @@ async def _process_single_file(
     if tb_file.size > max_bytes:
         await state.bot_api.edit_or_send(
             chat_id,
-            f"⚠️ Ye file <b>{format_bytes(tb_file.size)}</b> ki hai, aur aapke plan ka limit <b>{format_bytes(max_bytes)}</b> hai.\n\n"
-            f"2 GB tak ki files ke liye <b>💎 Premium (₹{settings.premium_price_inr})</b> upgrade karein!",
+            t(
+                lang,
+                "size_limit_exceeded",
+                file_size=format_bytes(tb_file.size),
+                max_size=format_bytes(max_bytes),
+                price=settings.premium_price_inr,
+            ),
             message_id=status_msg_id,
             buttons=[
                 [
                     btn_cb(
-                        f"💎 Upgrade (₹{settings.premium_price_inr})",
+                        t(lang, "btn_upgrade", price=settings.premium_price_inr),
                         "prem:view",
                         style="success",
                     )
@@ -337,8 +552,7 @@ async def _process_single_file(
     if state.download_semaphore.locked():
         await state.bot_api.edit_or_send(
             chat_id,
-            f"⏳ <b>{small_caps('Queued...')}</b>\n📄 <code>{escape(tb_file.name)}</code>\n"
-            "Doosre downloads complete hone ka wait ho raha hai.",
+            t(lang, "queued", title=small_caps("Queued..."), name=escape(tb_file.name)),
             message_id=status_msg_id,
         )
 
@@ -349,7 +563,7 @@ async def _process_single_file(
                 bot_api=state.bot_api,
                 chat_id=chat_id,
                 message_id=status_msg_id,
-                stage_title="Downloading to Server...",
+                stage_title=t(lang, "stage_download"),
                 filename=tb_file.name,
             )
             await tracker.update(0, tb_file.size, force=True)
@@ -369,7 +583,13 @@ async def _process_single_file(
             if actual_size > max_bytes or actual_size > TELEGRAM_HARD_MAX_BYTES:
                 await state.bot_api.edit_or_send(
                     chat_id,
-                    f"⚠️ File size <b>{format_bytes(actual_size)}</b> aapke plan limit (<b>{format_bytes(max_bytes)}</b>) se zyada hai.",
+                    t(
+                        lang,
+                        "size_limit_exceeded",
+                        file_size=format_bytes(actual_size),
+                        max_size=format_bytes(max_bytes),
+                        price=settings.premium_price_inr,
+                    ),
                     message_id=status_msg_id,
                 )
                 return False
@@ -382,8 +602,12 @@ async def _process_single_file(
                 await state.bot_api.edit_message_text(
                     chat_id,
                     status_msg_id,
-                    f"🎬 <b>{small_caps('Preparing Streamable Video...')}</b>\n"
-                    f"📄 <code>{escape(tb_file.name)}</code>",
+                    t(
+                        lang,
+                        "preparing_video",
+                        title=small_caps("Preparing Streamable Video..."),
+                        name=escape(tb_file.name),
+                    ),
                 )
                 raw_thumb: Path | None = None
                 if tb_file.thumbnail:
@@ -407,7 +631,7 @@ async def _process_single_file(
                     )
                 ]
 
-            tracker.reset_stage("Uploading to Telegram...")
+            tracker.reset_stage(t(lang, "stage_upload"))
             await tracker.update(0, actual_size, force=True)
 
             async def ul_cb(sent: int, total: int) -> None:
@@ -422,9 +646,10 @@ async def _process_single_file(
                 bot_username=state.bot_username,
             )
             if settings.auto_delete_seconds > 0:
-                caption += (
-                    f"\n\n⏳ <i>Auto-deletes in "
-                    f"{_format_autodel_label(settings.auto_delete_seconds)}.</i>"
+                caption += t(
+                    lang,
+                    "autodel_footer",
+                    time_label=_format_autodel_label(settings.auto_delete_seconds),
                 )
 
             sent_msg = await client.send_file(
@@ -470,17 +695,18 @@ async def _process_single_file(
 
 
 def register_user_handlers(client: Any, state: AppState) -> None:
-    """Register user commands, payment QR flow, callbacks, and TeraBox handler."""
+    """Register user commands, profile/language, QR payment, previews & downloads."""
 
     @client.on(events.NewMessage(pattern=r"^/cancel(?:\s|$)"))
     async def cmd_cancel_user(event: Any) -> None:
         prompt = state.user_prompts.pop(event.sender_id, None)
         if prompt:
+            user = await state.db.upsert_user(event.sender_id)
             await state.bot_api.edit_or_send(
                 event.chat_id,
-                "❌ Action cancelled.",
+                t(user.language, "cancelled"),
                 message_id=prompt.menu_msg_id,
-                buttons=[[btn_cb("🏠 Main Menu", "usr:home", style="primary")]],
+                buttons=[[btn_cb(t(user.language, "btn_home"), "usr:home", style="primary")]],
             )
             raise events.StopPropagation
 
@@ -492,18 +718,17 @@ def register_user_handlers(client: Any, state: AppState) -> None:
             username=getattr(sender, "username", None),
             first_name=getattr(sender, "first_name", None),
         )
+        lang = user.language
         if user.is_banned:
             await state.bot_api.send_message(
-                event.chat_id, "🚫 Aapka account ban hai.", reply_to_message_id=event.id
+                event.chat_id, t(lang, "banned"), reply_to_message_id=event.id
             )
             return
 
         settings = await state.db.get_settings()
         if settings.maintenance_mode and event.sender_id not in state.config.admin_ids:
             await state.bot_api.send_message(
-                event.chat_id,
-                "🛠 <b>Bot Maintenance Mode</b>\n\nAbhi update chal raha hai, thodi der baad try karein.",
-                reply_to_message_id=event.id,
+                event.chat_id, t(lang, "maintenance"), reply_to_message_id=event.id
             )
             return
 
@@ -511,7 +736,7 @@ def register_user_handlers(client: Any, state: AppState) -> None:
             client, event.sender_id, settings.force_join_channels
         )
         if missing:
-            text, buttons = build_force_join_prompt(missing)
+            text, buttons = build_force_join_prompt(missing, lang=lang)
             await state.bot_api.send_message(
                 event.chat_id, text, buttons=buttons, reply_to_message_id=event.id
             )
@@ -522,8 +747,8 @@ def register_user_handlers(client: Any, state: AppState) -> None:
             event.chat_id, text, buttons=buttons, reply_to_message_id=event.id
         )
 
-    @client.on(events.NewMessage(pattern=r"^/(?:myplan|status)(?:\s|$)"))
-    async def cmd_myplan(event: Any) -> None:
+    @client.on(events.NewMessage(pattern=r"^/(?:profile|myplan|status)(?:\s|$)"))
+    async def cmd_profile(event: Any) -> None:
         sender = await event.get_sender()
         user = await state.db.upsert_user(
             event.sender_id,
@@ -531,40 +756,27 @@ def register_user_handlers(client: Any, state: AppState) -> None:
             first_name=getattr(sender, "first_name", None),
         )
         settings = await state.db.get_settings()
-        daily_limit, max_bytes = _plan_limits(settings, user)
-        if user.is_premium:
-            expiry = (
-                user.premium_until.strftime("%Y-%m-%d")
-                if user.premium_until
-                else "Lifetime"
-            )
-            quota_str = "♾ Unlimited"
-            plan_str = f"💎 Premium (Valid till: {expiry})"
-        else:
-            remaining = max(0, (daily_limit or 0) - user.daily_count)
-            quota_str = f"{remaining} / {daily_limit} remaining today"
-            plan_str = "🆓 Free"
-
+        text, buttons = _build_profile_view(settings, user)
         await state.bot_api.send_message(
-            event.chat_id,
-            f"📊 <b>{small_caps('Your Plan Details')}</b>\n"
-            "━━━━━━━━━━━━━━━━━━━━\n"
-            f"🆔 <b>User ID:</b> <code>{user.user_id}</code>\n"
-            f"💠 <b>Plan:</b> {plan_str}\n"
-            f"📥 <b>Daily Quota:</b> {quota_str}\n"
-            f"📦 <b>Max File Size:</b> {format_bytes(max_bytes)}\n"
-            f"📈 <b>Total Downloads:</b> {user.total_downloads} ({format_bytes(user.total_bytes)})",
-            buttons=[
-                [
-                    btn_cb(
-                        f"💎 Upgrade (₹{settings.premium_price_inr})",
-                        "prem:view",
-                        style="success",
-                    ),
-                    btn_cb("🏠 Home", "usr:home", style="primary"),
-                ]
+            event.chat_id, text, buttons=buttons, reply_to_message_id=event.id
+        )
+
+    @client.on(events.NewMessage(pattern=r"^/(?:language|lang)(?:\s|$)"))
+    async def cmd_language(event: Any) -> None:
+        user = await state.db.upsert_user(event.sender_id)
+        text = (
+            f"🌐 <b>{small_caps('Select Language')}</b>\n\n"
+            f"Current: <b>{t(user.language, 'profile_lang_name')}</b>"
+        )
+        buttons = [
+            [
+                btn_cb("🇮🇳 Hinglish", "usr:lang:hinglish", style="primary"),
+                btn_cb("🇬🇧 English", "usr:lang:en", style="primary"),
             ],
-            reply_to_message_id=event.id,
+            [btn_cb(t(user.language, "btn_profile"), "usr:profile")],
+        ]
+        await state.bot_api.send_message(
+            event.chat_id, text, buttons=buttons, reply_to_message_id=event.id
         )
 
     @client.on(events.NewMessage(pattern=r"^/premium(?:\s|$)"))
@@ -595,61 +807,38 @@ def register_user_handlers(client: Any, state: AppState) -> None:
             await event.answer()
             return
 
-        if data == "usr:plan":
-            daily_limit, max_bytes = _plan_limits(settings, user)
-            if user.is_premium:
-                expiry = (
-                    user.premium_until.strftime("%Y-%m-%d")
-                    if user.premium_until
-                    else "Lifetime"
-                )
-                quota_str = "♾ Unlimited"
-                plan_str = f"💎 Premium ({expiry})"
-            else:
-                remaining = max(0, (daily_limit or 0) - user.daily_count)
-                quota_str = f"{remaining} / {daily_limit} remaining today"
-                plan_str = "🆓 Free"
-
-            text = (
-                f"📊 <b>{small_caps('Your Plan Details')}</b>\n"
-                "━━━━━━━━━━━━━━━━━━━━\n"
-                f"🆔 <b>User ID:</b> <code>{user.user_id}</code>\n"
-                f"💠 <b>Plan:</b> {plan_str}\n"
-                f"📥 <b>Daily Quota:</b> {quota_str}\n"
-                f"📦 <b>Max File Size:</b> {format_bytes(max_bytes)}\n"
-                f"📈 <b>Total Downloads:</b> {user.total_downloads} ({format_bytes(user.total_bytes)})"
-            )
-            buttons = [
-                [
-                    btn_cb(
-                        f"💎 Buy Premium (₹{settings.premium_price_inr})",
-                        "prem:view",
-                        style="success",
-                    )
-                ],
-                [btn_cb("⬅️ Back", "usr:home")],
-            ]
+        if data in ("usr:profile", "usr:plan"):
+            text, buttons = _build_profile_view(settings, user)
             await state.bot_api.edit_or_send(
                 event.chat_id, text, message_id=event.message_id, buttons=buttons
             )
             await event.answer()
             return
 
+        if data.startswith("usr:lang:"):
+            target_lang = data.split(":")[2]
+            user = await state.db.set_user_language(event.sender_id, target_lang)
+            text, buttons = _build_profile_view(settings, user)
+            await state.bot_api.edit_or_send(
+                event.chat_id, text, message_id=event.message_id, buttons=buttons
+            )
+            await event.answer(
+                "Language: English" if user.language == "en" else "Language: Hinglish"
+            )
+            return
+
         if data == "usr:help":
+            lang = user.language
             text = (
-                f"❓ <b>{small_caps('How to Use')}</b>\n"
+                f"❓ <b>{small_caps(t(lang, 'help_title'))}</b>\n"
                 "━━━━━━━━━━━━━━━━━━━━\n"
-                "1️⃣ Koi bhi <b>TeraBox link</b> paste karein (single file ya folder).\n"
-                "2️⃣ Single file turant download hokar upload ho jayegi.\n"
-                "3️⃣ Folder link me aap ek file ya <b>Download All</b> choose kar sakte hain.\n"
-                "4️⃣ Daily free limit khatam hone par <b>Mini App</b> me lowest quality stream dekh sakte hain.\n"
-                "5️⃣ Server se temporary files upload ke baad automatically delete ho jati hain."
+                + t(lang, "help_body")
             )
             await state.bot_api.edit_or_send(
                 event.chat_id,
                 text,
                 message_id=event.message_id,
-                buttons=[[btn_cb("⬅️ Back", "usr:home")]],
+                buttons=[[btn_cb(t(lang, "btn_back"), "usr:home")]],
             )
             await event.answer()
             return
@@ -658,6 +847,7 @@ def register_user_handlers(client: Any, state: AppState) -> None:
     async def handle_premium_cb(event: Any) -> None:
         data = event.data.decode("utf-8", errors="ignore")
         user = await state.db.upsert_user(event.sender_id)
+        lang = user.language
         settings = await state.db.get_settings()
 
         if data == "prem:view":
@@ -671,7 +861,7 @@ def register_user_handlers(client: Any, state: AppState) -> None:
 
         if data == "prem:buy":
             if not settings.upi_id:
-                await event.answer("Admin ne abhi UPI ID set nahi ki hai.", alert=True)
+                await event.answer(t(lang, "upi_not_set"), alert=True)
                 return
 
             try:
@@ -685,24 +875,24 @@ def register_user_handlers(client: Any, state: AppState) -> None:
                 await event.answer(f"QR error: {exc}", alert=True)
                 return
 
-            caption = (
-                f"💳 <b>{small_caps('Scan & Pay via UPI')}</b>\n"
-                "━━━━━━━━━━━━━━━━━━━━\n"
-                f"💰 <b>Amount:</b> ₹{settings.premium_price_inr} ({settings.premium_days} Days)\n"
-                f"🏦 <b>UPI ID:</b> <code>{escape(settings.upi_id)}</code>\n"
-                f"📝 <b>Note / Remark:</b> <code>{event.sender_id}</code>\n\n"
-                "1️⃣ Upar diya gaya QR kisi bhi UPI app (GPay / PhonePe / Paytm) se scan karein.\n"
-                "2️⃣ Payment ke baad neeche <b>📤 Send Payment Screenshot</b> button dabayein."
+            caption = t(
+                lang,
+                "qr_caption",
+                title=small_caps("Scan & Pay via UPI"),
+                price=settings.premium_price_inr,
+                days=settings.premium_days,
+                upi_id=escape(settings.upi_id),
+                user_id=event.sender_id,
             )
             buttons = [
                 [
                     btn_cb(
-                        "📤 Send Payment Screenshot",
+                        t(lang, "btn_send_ss"),
                         "prem:send_ss",
                         style="primary",
                     )
                 ],
-                [btn_cb("❌ Cancel", "prem:cancel", style="danger")],
+                [btn_cb(t(lang, "btn_cancel"), "prem:cancel", style="danger")],
             ]
             await state.bot_api.send_photo(
                 chat_id=event.chat_id,
@@ -719,23 +909,24 @@ def register_user_handlers(client: Any, state: AppState) -> None:
             state.user_prompts[event.sender_id] = UserPrompt(
                 "awaiting_payment_screenshot", event.message_id
             )
+            prompt_text = t(
+                lang,
+                "send_ss_prompt",
+                title=small_caps("Send Payment Screenshot"),
+            )
             ok, _ = await state.bot_api.edit_message_caption(
                 chat_id=event.chat_id,
                 message_id=event.message_id,
-                caption=(
-                    f"📸 <b>{small_caps('Send Payment Screenshot')}</b>\n\n"
-                    "Ab apna payment screenshot <b>Photo</b> ke roop me send karein.\n"
-                    "<i>Cancel karne ke liye neeche Cancel dabayein ya /cancel bhejein.</i>"
-                ),
-                buttons=[[btn_cb("❌ Cancel", "prem:cancel", style="danger")]],
+                caption=prompt_text,
+                buttons=[[btn_cb(t(lang, "btn_cancel"), "prem:cancel", style="danger")]],
             )
             if not ok:
                 await state.bot_api.send_message(
                     event.chat_id,
-                    "📸 Ab apna payment screenshot Photo ke roop me send karein.",
-                    buttons=[[btn_cb("❌ Cancel", "prem:cancel", style="danger")]],
+                    prompt_text,
+                    buttons=[[btn_cb(t(lang, "btn_cancel"), "prem:cancel", style="danger")]],
                 )
-            await event.answer("Ab screenshot photo bhejein!")
+            await event.answer()
             return
 
         if data == "prem:cancel":
@@ -744,7 +935,7 @@ def register_user_handlers(client: Any, state: AppState) -> None:
             await state.bot_api.edit_or_send(
                 event.chat_id, text, message_id=event.message_id, buttons=buttons
             )
-            await event.answer("Cancelled.")
+            await event.answer()
             return
 
     @client.on(events.NewMessage(func=lambda e: e.sender_id in state.user_prompts))
@@ -759,10 +950,12 @@ def register_user_handlers(client: Any, state: AppState) -> None:
         if prompt is None or prompt.mode != "awaiting_payment_screenshot":
             return
 
+        user = await state.db.upsert_user(event.sender_id)
+        lang = user.language
         if not event.photo:
             await state.bot_api.send_message(
                 event.chat_id,
-                "⚠️ Kripya payment ka <b>Photo screenshot</b> bhejein (ya /cancel karein).",
+                t(lang, "send_ss_need_photo"),
                 reply_to_message_id=event.id,
             )
             raise events.StopPropagation
@@ -819,17 +1012,17 @@ def register_user_handlers(client: Any, state: AppState) -> None:
                         exc,
                     )
 
-        # Clean up old QR prompt message and show confirmation cleanly
         if prompt.menu_msg_id:
             await state.bot_api.delete_message(event.chat_id, prompt.menu_msg_id)
 
         await state.bot_api.send_message(
             event.chat_id,
-            f"✅ <b>{small_caps('Screenshot Received!')}</b>\n"
-            "━━━━━━━━━━━━━━━━━━━━\n"
-            f"🆔 <b>Request ID:</b> <code>{escape(req.id)}</code>\n\n"
-            "⏳ Aapka payment admin ko verification ke liye bhej diya gaya hai.\n"
-            "<b>Aapka premium 10 se 15 minutes me activate ho jayega!</b> 💎",
+            t(
+                lang,
+                "ss_received",
+                title=small_caps("Screenshot Received!"),
+                req_id=escape(req.id),
+            ),
             reply_to_message_id=event.id,
         )
         raise events.StopPropagation
@@ -841,29 +1034,28 @@ def register_user_handlers(client: Any, state: AppState) -> None:
             await event.answer()
             return
 
+        user = await state.db.upsert_user(event.sender_id)
+        lang = user.language
         settings = await state.db.get_settings()
         missing = await get_missing_channels(
             client, event.sender_id, settings.force_join_channels
         )
         if missing:
-            await event.answer(
-                "Abhi sabhi required channels join nahi kiye hain.", alert=True
-            )
-            text, buttons = build_force_join_prompt(missing)
+            await event.answer(t(lang, "fj_not_joined"), alert=True)
+            text, buttons = build_force_join_prompt(missing, lang=lang)
             await state.bot_api.edit_or_send(
                 event.chat_id, text, message_id=event.message_id, buttons=buttons
             )
             return
 
-        user = await state.db.upsert_user(event.sender_id)
         text, buttons = _build_home_view(settings, user)
         await state.bot_api.edit_or_send(
             event.chat_id,
-            f"✅ <b>Verified!</b>\n\n{text}",
+            f"{t(lang, 'fj_verified')}\n\n{text}",
             message_id=event.message_id,
             buttons=buttons,
         )
-        await event.answer("Membership verified!")
+        await event.answer()
 
     @client.on(events.CallbackQuery(pattern=rb"^dl:"))
     async def handle_download_cb(event: Any) -> None:
@@ -873,35 +1065,52 @@ def register_user_handlers(client: Any, state: AppState) -> None:
             return
 
         action, token = parts[1], parts[2]
+        user = await state.db.upsert_user(event.sender_id)
+        lang = user.language
+
         state.prune_batches()
         batch = state.pending_batches.get(token)
         if batch is None:
-            await event.answer("Ye link expire ho chuki hai. Link dubara bhejein.", alert=True)
+            await event.answer(t(lang, "link_expired"), alert=True)
             return
 
         if batch.user_id != event.sender_id:
-            await event.answer("Ye aapki request nahi hai.", alert=True)
+            await event.answer(t(lang, "not_your_request"), alert=True)
             return
 
         if action == "page" and len(parts) == 4:
             page = int(parts[3])
-            text, buttons = _build_batch_view(token, batch, page=page)
+            text, buttons = _build_batch_view(lang, token, batch, page=page)
             await state.bot_api.edit_or_send(
                 event.chat_id, text, message_id=event.message_id, buttons=buttons
             )
             await event.answer()
             return
 
-        if event.sender_id in state.active_user_tasks:
-            await event.answer(
-                "Aapka ek download already chal raha hai. Wait karein.", alert=True
+        settings = await state.db.get_settings()
+
+        if action == "preview" and len(parts) == 4:
+            idx = int(parts[3])
+            if idx < 0 or idx >= len(batch.files):
+                await event.answer("Invalid file.", alert=True)
+                return
+            await event.answer()
+            await _send_file_preview(
+                state,
+                event.chat_id,
+                user,
+                settings,
+                token,
+                idx,
+                batch.files[idx],
+                replace_message_id=event.message_id,
+                show_back_to_folder=len(batch.files) > 1,
             )
             return
 
-        settings = await state.db.get_settings()
-        user = await state.db.get_user(event.sender_id)
-        if user is None:
-            user = await state.db.upsert_user(event.sender_id)
+        if event.sender_id in state.active_user_tasks:
+            await event.answer(t(lang, "already_downloading"), alert=True)
+            return
 
         if action == "one" and len(parts) == 4:
             idx = int(parts[3])
@@ -913,7 +1122,7 @@ def register_user_handlers(client: Any, state: AppState) -> None:
             daily_limit, _ = _plan_limits(settings, user)
             if daily_limit is not None and user.daily_count >= daily_limit:
                 lim_text, lim_buttons = await _build_limit_reached_response(
-                    state, settings, event.sender_id, tb_file
+                    state, settings, user, tb_file
                 )
                 await state.bot_api.edit_or_send(
                     event.chat_id,
@@ -921,10 +1130,18 @@ def register_user_handlers(client: Any, state: AppState) -> None:
                     message_id=event.message_id,
                     buttons=lim_buttons,
                 )
-                await event.answer("Daily limit reached!")
+                await event.answer()
                 return
 
             await event.answer("Starting download...")
+            status_msg_id = await state.bot_api.edit_or_send(
+                event.chat_id,
+                f"⏳ <b>Starting...</b>\n📄 <code>{escape(tb_file.name)}</code>",
+                message_id=event.message_id,
+            )
+            if status_msg_id is None:
+                return
+
             state.active_user_tasks.add(event.sender_id)
             try:
                 ok = await _process_single_file(
@@ -934,18 +1151,24 @@ def register_user_handlers(client: Any, state: AppState) -> None:
                     None,
                     event.sender_id,
                     tb_file,
-                    event.message_id,
+                    status_msg_id,
                 )
                 if ok:
-                    await state.bot_api.delete_message(
-                        event.chat_id, event.message_id
-                    )
+                    await state.bot_api.delete_message(event.chat_id, status_msg_id)
             finally:
                 state.active_user_tasks.discard(event.sender_id)
             return
 
         if action == "all":
             await event.answer("Batch download started...")
+            status_msg_id = await state.bot_api.edit_or_send(
+                event.chat_id,
+                f"📁 <b>Batch (0/{len(batch.files)})</b>...",
+                message_id=event.message_id,
+            )
+            if status_msg_id is None:
+                return
+
             state.active_user_tasks.add(event.sender_id)
             sent_count = 0
             try:
@@ -956,12 +1179,12 @@ def register_user_handlers(client: Any, state: AppState) -> None:
                     daily_limit, _ = _plan_limits(latest_settings, latest_user)
                     if daily_limit is not None and latest_user.daily_count >= daily_limit:
                         lim_text, lim_buttons = await _build_limit_reached_response(
-                            state, latest_settings, event.sender_id, tb_file
+                            state, latest_settings, latest_user, tb_file
                         )
                         await state.bot_api.edit_or_send(
                             event.chat_id,
                             f"<b>Stopped at {idx}/{len(batch.files)}</b>\n\n{lim_text}",
-                            message_id=event.message_id,
+                            message_id=status_msg_id,
                             buttons=lim_buttons,
                         )
                         return
@@ -970,7 +1193,7 @@ def register_user_handlers(client: Any, state: AppState) -> None:
                         event.chat_id,
                         f"📁 <b>Batch [{idx}/{len(batch.files)}]</b>\n"
                         f"📄 <code>{escape(tb_file.name)}</code>",
-                        message_id=event.message_id,
+                        message_id=status_msg_id,
                     )
                     ok = await _process_single_file(
                         client,
@@ -979,7 +1202,7 @@ def register_user_handlers(client: Any, state: AppState) -> None:
                         None,
                         event.sender_id,
                         tb_file,
-                        event.message_id,
+                        status_msg_id,
                     )
                     if ok:
                         sent_count += 1
@@ -987,7 +1210,7 @@ def register_user_handlers(client: Any, state: AppState) -> None:
                 await state.bot_api.edit_or_send(
                     event.chat_id,
                     f"✅ <b>Batch Complete:</b> {sent_count}/{len(batch.files)} file(s) sent.",
-                    message_id=event.message_id,
+                    message_id=status_msg_id,
                 )
             finally:
                 state.active_user_tasks.discard(event.sender_id)
@@ -1012,18 +1235,17 @@ def register_user_handlers(client: Any, state: AppState) -> None:
             username=getattr(sender, "username", None),
             first_name=getattr(sender, "first_name", None),
         )
+        lang = user.language
         if user.is_banned:
             await state.bot_api.send_message(
-                event.chat_id, "🚫 Aapka account ban hai.", reply_to_message_id=event.id
+                event.chat_id, t(lang, "banned"), reply_to_message_id=event.id
             )
             return
 
         settings = await state.db.get_settings()
         if settings.maintenance_mode and event.sender_id not in state.config.admin_ids:
             await state.bot_api.send_message(
-                event.chat_id,
-                "🛠 <b>Bot Maintenance Mode</b>\n\nAbhi maintenance chal raha hai, thodi der baad try karein.",
-                reply_to_message_id=event.id,
+                event.chat_id, t(lang, "maintenance"), reply_to_message_id=event.id
             )
             return
 
@@ -1031,7 +1253,7 @@ def register_user_handlers(client: Any, state: AppState) -> None:
             client, event.sender_id, settings.force_join_channels
         )
         if missing:
-            fj_text, fj_buttons = build_force_join_prompt(missing)
+            fj_text, fj_buttons = build_force_join_prompt(missing, lang=lang)
             await state.bot_api.send_message(
                 event.chat_id, fj_text, buttons=fj_buttons, reply_to_message_id=event.id
             )
@@ -1040,7 +1262,7 @@ def register_user_handlers(client: Any, state: AppState) -> None:
         if event.sender_id in state.active_user_tasks:
             await state.bot_api.send_message(
                 event.chat_id,
-                "⏳ Aapka ek download already chal raha hai. Complete hone ka wait karein.",
+                t(lang, "already_downloading"),
                 reply_to_message_id=event.id,
             )
             return
@@ -1048,15 +1270,13 @@ def register_user_handlers(client: Any, state: AppState) -> None:
         active_key = await state.db.get_active_api_key()
         if active_key is None:
             await state.bot_api.send_message(
-                event.chat_id,
-                "⚠️ Abhi koi API key active nahi hai. Admin /admin me jakar API key ON karein.",
-                reply_to_message_id=event.id,
+                event.chat_id, t(lang, "no_active_key"), reply_to_message_id=event.id
             )
             return
 
         status_msg_id = await state.bot_api.send_message(
             event.chat_id,
-            f"🔍 <b>{small_caps('Fetching TeraBox Link...')}</b>",
+            t(lang, "fetching_link", title=small_caps(t(lang, "fetching_title"))),
             reply_to_message_id=event.id,
         )
         if status_msg_id is None:
@@ -1091,38 +1311,31 @@ def register_user_handlers(client: Any, state: AppState) -> None:
 
         if not tb_resp.files:
             await state.bot_api.edit_or_send(
-                event.chat_id,
-                "❌ Is link me koi downloadable file nahi mili.",
-                message_id=status_msg_id,
+                event.chat_id, t(lang, "no_files_found"), message_id=status_msg_id
             )
             return
 
-        # If single file, process immediately (or show Mini App lowest stream if daily limit reached)
-        if len(tb_resp.files) == 1:
-            tb_file = tb_resp.files[0]
-            state.active_user_tasks.add(event.sender_id)
-            try:
-                ok = await _process_single_file(
-                    client,
-                    state,
-                    event.chat_id,
-                    event.id,
-                    event.sender_id,
-                    tb_file,
-                    status_msg_id,
-                )
-                if ok:
-                    await state.bot_api.delete_message(event.chat_id, status_msg_id)
-            finally:
-                state.active_user_tasks.discard(event.sender_id)
-            return
-
-        # Multi-file folder link
         state.prune_batches()
         token = uuid4().hex[:10]
         batch = PendingBatch(user_id=event.sender_id, files=tb_resp.files)
         state.pending_batches[token] = batch
-        batch_text, batch_buttons = _build_batch_view(token, batch, page=0)
+
+        # Show rich file preview first (never auto-download immediately)
+        if len(tb_resp.files) == 1:
+            await _send_file_preview(
+                state,
+                event.chat_id,
+                user,
+                settings,
+                token,
+                0,
+                tb_resp.files[0],
+                replace_message_id=status_msg_id,
+                show_back_to_folder=False,
+            )
+            return
+
+        batch_text, batch_buttons = _build_batch_view(lang, token, batch, page=0)
         await state.bot_api.edit_or_send(
             event.chat_id, batch_text, message_id=status_msg_id, buttons=batch_buttons
         )

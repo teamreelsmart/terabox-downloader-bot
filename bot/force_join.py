@@ -11,6 +11,7 @@ from telethon.tl.functions.messages import ExportChatInviteRequest
 
 from bot.bot_api import btn_cb, btn_url
 from bot.fonts import small_caps
+from bot.i18n import t
 
 logger = logging.getLogger(__name__)
 
@@ -69,19 +70,21 @@ async def get_missing_channels(
 
 def build_force_join_prompt(
     missing: list[tuple[str, str]],
+    lang: str = "hinglish",
 ) -> tuple[str, list[list[dict[str, Any]]]]:
     """Build stylized force-join message and coloured inline buttons."""
     buttons: list[list[dict[str, Any]]] = []
     for idx, (title, url) in enumerate(missing, start=1):
         if url:
-            buttons.append([btn_url(f"📢 Join {title}", url, style="primary")])
+            buttons.append(
+                [btn_url(t(lang, "btn_join_channel", title=title), url, style="primary")]
+            )
         else:
             buttons.append([btn_cb(f"📢 {title} (#{idx})", "fj:noop", style="primary")])
 
-    buttons.append([btn_cb("✅ Verify Membership", "fj:verify", style="success")])
+    buttons.append([btn_cb(t(lang, "btn_verify_fj"), "fj:verify", style="success")])
     text = (
-        f"🔐 <b>{small_caps('Channel Membership Required')}</b>\n\n"
-        "Bot use karne ke liye pehle neeche diye gaye channel(s) join karein, "
-        "phir <b>✅ Verify Membership</b> par click karein."
+        f"🔐 <b>{small_caps(t(lang, 'fj_title'))}</b>\n\n"
+        f"{t(lang, 'fj_body')}"
     )
     return text, buttons

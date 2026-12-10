@@ -6,6 +6,7 @@ import asyncio
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import tempfile
 
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".flv", ".m4v", ".ts"}
 MP4_COMPAT_VIDEO_CODECS = {"h264", "hevc", "mpeg4"}
@@ -187,4 +188,31 @@ async def prepare_thumbnail(
         return out_thumb
 
     out_thumb.unlink(missing_ok=True)
+    return None
+
+
+async def convert_image_to_jpeg_bytes(raw_bytes: bytes) -> bytes | None:
+    """Convert WEBP/other image bytes to JPEG bytes for Telegram photo previews."""
+    if not raw_bytes:
+        return None
+    if raw_bytes[:3] == b"\xff\xd8\xff" or raw_bytes[:8] == b"\x89PNG\r\n\x1a\n":
+        return raw_bytes
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        in_path = tmp_dir / "input.img"
+        out_path = tmp_dir / "output.jpg"
+        in_path.write_bytes(raw_bytes)
+        code, _, _ = await _run_command(
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(in_path),
+            "-q:v",
+            "3",
+            str(out_path),
+            timeout=20,
+        )
+        if code == 0 and out_path.exists() and out_path.stat().st_size > 0:
+            return out_path.read_bytes()
     return None
