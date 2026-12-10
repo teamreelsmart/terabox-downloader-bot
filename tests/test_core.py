@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
 import os
 import unittest
 from unittest.mock import patch
+from urllib.parse import urlencode
 
 from bot.bot_api import btn_cb, btn_webapp, strip_button_styles
 from bot.config import load_config
@@ -20,6 +24,7 @@ from bot.terabox_api import (
     pick_lowest_quality_stream,
     sort_stream_qualities,
 )
+from bot.webapp import verify_telegram_init_data
 
 SAMPLE_RESPONSE = {
     "status": "success",
@@ -168,6 +173,25 @@ class TestCoreLogic(unittest.TestCase):
             {"1080p": "u3", "360p": "u1", "720p": "u2"}
         )
         self.assertEqual([q for q, _ in sorted_qs], ["360p", "720p", "1080p"])
+
+    def test_verify_telegram_init_data(self) -> None:
+        bot_token = "123456:TEST_TOKEN"
+        user_json = json.dumps({"id": 999111, "first_name": "Amit"})
+        fields = {"auth_date": "1700000000", "query_id": "AAE", "user": user_json}
+        data_check = "\n".join(f"{k}={v}" for k, v in sorted(fields.items()))
+        secret = hmac.new(
+            b"WebAppData", bot_token.encode("utf-8"), hashlib.sha256
+        ).digest()
+        sig = hmac.new(secret, data_check.encode("utf-8"), hashlib.sha256).hexdigest()
+        init_data = urlencode({**fields, "hash": sig})
+
+        verified = verify_telegram_init_data(init_data, bot_token)
+        self.assertIsNotNone(verified)
+        assert verified is not None
+        self.assertEqual(verified["id"], 999111)
+
+        self.assertIsNone(verify_telegram_init_data(init_data + "tamper", bot_token))
+        self.assertIsNone(verify_telegram_init_data(init_data, "wrong:token"))
 
 
 if __name__ == "__main__":

@@ -6,7 +6,8 @@ A feature-rich Telegram bot built with **Telethon (MTProto up to 2 GB uploads)**
 - **Coloured Inline Buttons & Edit-First UX**: Uses Telegram Bot API 9.4 `style` (`primary`, `success`, `danger`) and edits existing messages instead of spamming chat.
 - **Bilingual UI (English & Hinglish)** + **My Profile**: Users can view their profile, quota, total downloads, and switch between **English** and **Hinglish** anytime from `👤 My Profile` or `/language`.
 - **Thumbnail & File Preview Before Download**: Sending a TeraBox link shows the thumbnail, file name, size, duration, and available stream qualities first, with `⬇️ Download File` and `▶️ Watch in Mini App` buttons.
-- **Upgraded Cinema Mini App Player**: Glassmorphic dark UI with quality switcher pills, speed control, -10s/+10s seek, PiP, subtitle support, and **⛶ Full Size** mode.
+- **Upgraded Cinema Mini App Player & `/miniapp` Home**: Glassmorphic dark UI with `/miniapp` landing page, quality switcher pills, speed control, -10s/+10s seek, PiP, subtitle support, and **⛶ Full Size** mode.
+- **AdsGram Rewarded Ads Ready (`/admin` → AdsGram Settings)**: Supports `sad.min.js` Rewarded Video ads with Telegram `initData` HMAC-SHA256 backend verification, bonus download credits (`+1` download/ad), ad-gated lowest-quality stream unlock, and live `blockId` / `debug` mode toggle from `/admin`.
 - **2 GB Uploads & Streamable Videos**: Downloads TeraBox files to ephemeral storage with live progress bars, prepares `+faststart` MP4 & JPEG thumbnails via `ffmpeg`/`ffprobe`, and always auto-deletes temporary server files.
 - **xAPIverse Multi-API-Key Manager** (`/admin`): Add multiple `xAPIverse-Key` accounts, view monthly (`YYYY-MM`) request counts and `free_credits_remaining`, and keep **1 key ON** at a time.
 - **Live Admin Customization (`/admin` → Customize Bot)**:

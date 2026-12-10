@@ -45,12 +45,15 @@ async def run_bot() -> None:
         default_free_max_mb=config.free_max_file_size_mb,
         default_premium_max_mb=config.premium_max_file_size_mb,
         default_force_join=config.force_join_channels,
+        default_adsgram_block_id=config.adsgram_block_id,
     )
 
     bot_api = BotApiClient(config.bot_token)
     await bot_api.start()
 
-    webapp = WebAppServer(db=db, host=config.host, port=config.port)
+    webapp = WebAppServer(
+        db=db, host=config.host, port=config.port, bot_token=config.bot_token
+    )
     await webapp.start()
 
     try:

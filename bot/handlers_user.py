@@ -52,8 +52,9 @@ FILES_PER_PAGE = 8
 def _plan_limits(settings: BotSettings, user: UserRecord) -> tuple[int | None, int]:
     if user.is_premium:
         return None, min(TELEGRAM_HARD_MAX_BYTES, settings.premium_max_file_size_bytes)
+    effective_daily = settings.free_daily_limit + max(0, user.bonus_downloads)
     return (
-        settings.free_daily_limit,
+        effective_daily,
         min(TELEGRAM_HARD_MAX_BYTES, settings.free_max_file_size_bytes),
     )
 
@@ -81,7 +82,7 @@ async def _schedule_telegram_delete(
 
 
 def _build_home_view(
-    settings: BotSettings, user: UserRecord
+    settings: BotSettings, user: UserRecord, public_base_url: str = ""
 ) -> tuple[str, list[list[dict[str, Any]]]]:
     lang = user.language
     daily_limit, max_bytes = _plan_limits(settings, user)
@@ -116,6 +117,10 @@ def _build_home_view(
         ]
     ]
     second_row: list[dict[str, Any]] = [btn_cb(t(lang, "btn_help"), "usr:help")]
+    if public_base_url.startswith("https://"):
+        second_row.append(
+            btn_webapp(t(lang, "btn_miniapp"), f"{public_base_url}/miniapp", style="primary")
+        )
     if settings.support_url:
         second_row.append(
             btn_url(t(lang, "btn_support"), settings.support_url, style="primary")
@@ -254,10 +259,15 @@ async def _build_limit_reached_response(
                 thumbnail=tb_file.thumbnail,
             )
             player_url = f"{base_url}/miniapp/player?token={token}"
+            btn_key = (
+                "btn_watch_ad_low_miniapp"
+                if (settings.ads_enabled and settings.adsgram_block_id)
+                else "btn_watch_low_miniapp"
+            )
             buttons.append(
                 [
                     btn_webapp(
-                        t(lang, "btn_watch_low_miniapp", quality=quality),
+                        t(lang, btn_key, quality=quality),
                         player_url,
                         style="primary",
                     )
@@ -266,6 +276,21 @@ async def _build_limit_reached_response(
             stream_note = t(lang, "limit_stream_note", quality=escape(quality))
         else:
             stream_note = t(lang, "limit_no_https", quality=escape(quality))
+
+    if (
+        state.config.public_base_url.startswith("https://")
+        and settings.ads_enabled
+        and settings.adsgram_block_id
+    ):
+        buttons.append(
+            [
+                btn_webapp(
+                    t(lang, "btn_earn_bonus"),
+                    f"{state.config.public_base_url}/miniapp",
+                    style="primary",
+                )
+            ]
+        )
 
     buttons.append(
         [
@@ -373,9 +398,14 @@ async def _send_file_preview(
                     is_limit_stream=True,
                     thumbnail=tb_file.thumbnail,
                 )
+                stream_btn_key = (
+                    "btn_watch_ad_low_miniapp"
+                    if (settings.ads_enabled and settings.adsgram_block_id)
+                    else "btn_watch_low_miniapp"
+                )
                 action_row.append(
                     btn_webapp(
-                        t(lang, "btn_watch_low_miniapp", quality=q_low),
+                        t(lang, stream_btn_key, quality=q_low),
                         f"{base_url}/miniapp/player?token={st_token}",
                         style="primary",
                     )
@@ -742,7 +772,7 @@ def register_user_handlers(client: Any, state: AppState) -> None:
             )
             return
 
-        text, buttons = _build_home_view(settings, user)
+        text, buttons = _build_home_view(settings, user, state.config.public_base_url)
         await state.bot_api.send_message(
             event.chat_id, text, buttons=buttons, reply_to_message_id=event.id
         )
@@ -800,7 +830,7 @@ def register_user_handlers(client: Any, state: AppState) -> None:
         settings = await state.db.get_settings()
 
         if data == "usr:home":
-            text, buttons = _build_home_view(settings, user)
+            text, buttons = _build_home_view(settings, user, state.config.public_base_url)
             await state.bot_api.edit_or_send(
                 event.chat_id, text, message_id=event.message_id, buttons=buttons
             )
@@ -931,7 +961,7 @@ def register_user_handlers(client: Any, state: AppState) -> None:
 
         if data == "prem:cancel":
             state.user_prompts.pop(event.sender_id, None)
-            text, buttons = _build_home_view(settings, user)
+            text, buttons = _build_home_view(settings, user, state.config.public_base_url)
             await state.bot_api.edit_or_send(
                 event.chat_id, text, message_id=event.message_id, buttons=buttons
             )
@@ -1048,7 +1078,7 @@ def register_user_handlers(client: Any, state: AppState) -> None:
             )
             return
 
-        text, buttons = _build_home_view(settings, user)
+        text, buttons = _build_home_view(settings, user, state.config.public_base_url)
         await state.bot_api.edit_or_send(
             event.chat_id,
             f"{t(lang, 'fj_verified')}\n\n{text}",

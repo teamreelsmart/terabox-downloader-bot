@@ -92,3 +92,23 @@ Ye guide step-by-step batati hai ki aap is bot ko **Render** ya **Koyeb** par ka
    - **⏳ Auto-Delete Timer** (agar chat se files auto-delete karni hon)
    - **📢 Force Join Channels** (agar required channel lagana ho — bot ko us channel me Admin zaroor banayein)
 4. Test karein `/start` aur ek TeraBox link bhejkar!
+
+---
+
+## Step 4: Mini App & AdsGram Setup (Rewarded Ads)
+
+1. **`@BotFather` Web App URL Update Karein**:
+   - `@BotFather` → `/myapps` → apna Mini App select karein → **Edit Web App URL**:
+     ```
+     https://<your-PUBLIC_BASE_URL>/miniapp
+     ```
+   - Browser me `https://<your-PUBLIC_BASE_URL>/miniapp` open karke verify karein ki page `200 OK` ke saath khul raha hai (404 nahi aana chahiye).
+2. **`partner.adsgram.ai/platforms` Par Submit Karein**:
+   - **Add Platform** → **Telegram Mini App (TMA)**
+   - **Mini App Link**: `https://t.me/<YourBot>/<YourApp>`
+   - **Web App URL**: `https://<your-PUBLIC_BASE_URL>/miniapp`
+   - **Ad Block Format**: **Rewarded Video** create karein (optional S2S Reward URL: `https://<your-PUBLIC_BASE_URL>/adsgram/reward?userid=[userId]`).
+   - Moderation ke liye submit karein (4–10 hours).
+3. **Block ID Bot Me Add Karein**:
+   - AdsGram se mila numeric `blockId` Telegram me `/admin` → **⚙️ Customize Bot** → **📺 AdsGram Settings** → **🔑 Set Block ID** me paste karein (ya `.env` me `ADSGRAM_BLOCK_ID` set karein).
+   - Moderation approve hone tak testing ke liye **🧪 Debug Mode** ON kar sakte hain; live users ke liye Debug OFF rakhein!

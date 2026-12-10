@@ -159,6 +159,11 @@ def _render_settings_view(
     )
     upi_str = settings.upi_id or "Not Set"
     maint_str = "🔴 ON" if settings.maintenance_mode else "🟢 OFF"
+    ads_str = (
+        f"🟢 ON (Block: {settings.adsgram_block_id or 'Unset'})"
+        if settings.ads_enabled
+        else "⚫ OFF"
+    )
 
     text = (
         f"⚙️ <b>{small_caps('Bot Customization Panel')}</b>\n"
@@ -167,6 +172,7 @@ def _render_settings_view(
         f"💎 <b>Premium Plan:</b> ₹{settings.premium_price_inr} / {settings.premium_days} days\n"
         f"📏 <b>Free Limit:</b> {settings.free_daily_limit}/day | "
         f"Free Max: {settings.free_max_file_size_mb} MB | Prem Max: {settings.premium_max_file_size_mb} MB\n"
+        f"📺 <b>AdsGram Ads:</b> {escape(ads_str)}\n"
         f"⏳ <b>Chat Auto-Delete:</b> {auto_del_str}\n"
         f"📢 <b>Force Join:</b> <code>{escape(fj_str)}</code>\n"
         f"🆘 <b>Support URL:</b> {escape(settings.support_url or 'Not Set')}\n"
@@ -185,20 +191,71 @@ def _render_settings_view(
         ],
         [
             btn_cb("📏 Daily & Size Limits", "adm:set_limits", style="primary"),
-            btn_cb("📢 Force Join Channels", "adm:set_fj", style="primary"),
+            btn_cb("📺 AdsGram Settings", "adm:set_ads", style="primary"),
         ],
         [
+            btn_cb("📢 Force Join Channels", "adm:set_fj"),
             btn_cb("👋 Welcome Message", "adm:set_welcome"),
-            btn_cb("🆘 Support Link", "adm:set_support"),
         ],
         [
+            btn_cb("🆘 Support Link", "adm:set_support"),
             btn_cb(
                 f"🛠 Maintenance: {'ON' if settings.maintenance_mode else 'OFF'}",
                 "adm:toggle_maint",
                 style="danger" if settings.maintenance_mode else "success",
             ),
-            btn_cb("⬅️ Back", "adm:home"),
         ],
+        [btn_cb("⬅️ Back", "adm:home")],
+    ]
+    return text, buttons
+
+
+def _render_ads_view(
+    settings: BotSettings, public_base_url: str
+) -> tuple[str, list[list[dict[str, Any]]]]:
+    miniapp_url = (
+        f"{public_base_url}/miniapp"
+        if public_base_url
+        else "https://<YOUR_APP_DOMAIN>/miniapp"
+    )
+    reward_url = (
+        f"{public_base_url}/adsgram/reward?userid=[userId]"
+        if public_base_url
+        else "https://<YOUR_APP_DOMAIN>/adsgram/reward?userid=[userId]"
+    )
+    status_str = "🟢 ON" if settings.ads_enabled else "⚫ OFF"
+    debug_str = "🧪 ON (Test Ads)" if settings.adsgram_debug else "🚀 OFF (Live Ads)"
+    block_str = settings.adsgram_block_id or "Not Set"
+
+    text = (
+        f"📺 <b>{small_caps('AdsGram Monetization Settings')}</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"📡 <b>Status:</b> {status_str}\n"
+        f"🔑 <b>Block ID:</b> <code>{escape(block_str)}</code>\n"
+        f"🧪 <b>Debug Mode:</b> {debug_str}\n"
+        f"🎁 <b>Reward:</b> +{settings.bonus_per_ad} download / ad "
+        f"(Max {settings.max_bonus_ads_per_day} ads/day)\n\n"
+        f"🌐 <b>Mini App URL (for BotFather &amp; AdsGram):</b>\n<code>{escape(miniapp_url)}</code>\n\n"
+        f"🔁 <b>Optional S2S Reward URL:</b>\n<code>{escape(reward_url)}</code>"
+    )
+    buttons = [
+        [
+            btn_cb(
+                "⚫ Turn Ads OFF" if settings.ads_enabled else "🟢 Turn Ads ON",
+                "adm:ads_toggle",
+                style="danger" if settings.ads_enabled else "success",
+            ),
+            btn_cb("🔑 Set Block ID", "adm:ads_block", style="primary"),
+        ],
+        [
+            btn_cb(
+                f"🧪 Debug: {'ON' if settings.adsgram_debug else 'OFF'}",
+                "adm:ads_debug",
+                style="primary",
+            ),
+            btn_cb("🎁 Bonus & Max Ads", "adm:ads_limits"),
+        ],
+        [btn_cb("⬅️ Back", "adm:settings")],
     ]
     return text, buttons
 
@@ -692,6 +749,48 @@ def register_admin_handlers(client: Any, state: AppState) -> None:
             )
             raise events.StopPropagation
 
+        if mode == "awaiting_ads_block":
+            block_id = "" if text.lower() in ("none", "off", "clear") else text.strip()
+            settings = await state.db.update_settings(
+                adsgram_block_id=block_id,
+                ads_enabled=bool(block_id),
+            )
+            a_text, a_buttons = _render_ads_view(
+                settings, state.config.public_base_url
+            )
+            await state.bot_api.edit_or_send(
+                event.chat_id,
+                f"✅ AdsGram Block ID updated!\n\n{a_text}",
+                message_id=prompt.menu_msg_id,
+                buttons=a_buttons,
+            )
+            raise events.StopPropagation
+
+        if mode == "awaiting_ads_limits":
+            parts = [p.strip() for p in text.split("|")]
+            if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+                await state.bot_api.edit_or_send(
+                    event.chat_id,
+                    "❌ Format galat hai. Example: <code>1 | 5</code>",
+                    message_id=prompt.menu_msg_id,
+                    buttons=[[btn_cb("⬅️ Back", "adm:set_ads")]],
+                )
+                raise events.StopPropagation
+            settings = await state.db.update_settings(
+                bonus_per_ad=max(1, int(parts[0])),
+                max_bonus_ads_per_day=max(1, int(parts[1])),
+            )
+            a_text, a_buttons = _render_ads_view(
+                settings, state.config.public_base_url
+            )
+            await state.bot_api.edit_or_send(
+                event.chat_id,
+                f"✅ Ad reward limits updated!\n\n{a_text}",
+                message_id=prompt.menu_msg_id,
+                buttons=a_buttons,
+            )
+            raise events.StopPropagation
+
     @client.on(events.CallbackQuery(pattern=rb"^adm:"))
     async def handle_admin_callbacks(event: Any) -> None:
         if not _is_admin(state, event.sender_id):
@@ -780,6 +879,69 @@ def register_admin_handlers(client: Any, state: AppState) -> None:
             text, buttons = _render_settings_view(settings)
             await state.bot_api.edit_or_send(
                 chat_id, text, message_id=msg_id, buttons=buttons
+            )
+            await event.answer()
+            return
+
+        if data == "adm:set_ads":
+            state.admin_prompts.pop(event.sender_id, None)
+            settings = await state.db.get_settings()
+            text, buttons = _render_ads_view(settings, state.config.public_base_url)
+            await state.bot_api.edit_or_send(
+                chat_id, text, message_id=msg_id, buttons=buttons
+            )
+            await event.answer()
+            return
+
+        if data == "adm:ads_toggle":
+            cur = await state.db.get_settings()
+            if not cur.ads_enabled and not cur.adsgram_block_id:
+                await event.answer("Pehle AdsGram Block ID set karein.", alert=True)
+                return
+            settings = await state.db.update_settings(ads_enabled=not cur.ads_enabled)
+            text, buttons = _render_ads_view(settings, state.config.public_base_url)
+            await state.bot_api.edit_or_send(
+                chat_id, text, message_id=msg_id, buttons=buttons
+            )
+            await event.answer(f"Ads {'ON' if settings.ads_enabled else 'OFF'}")
+            return
+
+        if data == "adm:ads_debug":
+            cur = await state.db.get_settings()
+            settings = await state.db.update_settings(
+                adsgram_debug=not cur.adsgram_debug
+            )
+            text, buttons = _render_ads_view(settings, state.config.public_base_url)
+            await state.bot_api.edit_or_send(
+                chat_id, text, message_id=msg_id, buttons=buttons
+            )
+            await event.answer(
+                f"Debug mode {'ON' if settings.adsgram_debug else 'OFF'}"
+            )
+            return
+
+        if data == "adm:ads_block":
+            state.admin_prompts[event.sender_id] = AdminPrompt("awaiting_ads_block", msg_id)
+            await state.bot_api.edit_or_send(
+                chat_id,
+                "🔑 <b>AdsGram Rewarded Block ID</b>\n\n"
+                "<code>partner.adsgram.ai</code> se mila numeric Block ID bhejein (e.g. <code>12345</code>).\n"
+                "<i>Clear karne ke liye</i> <code>clear</code> <i>bhejein.</i>",
+                message_id=msg_id,
+                buttons=[[btn_cb("❌ Cancel", "adm:set_ads", style="danger")]],
+            )
+            await event.answer()
+            return
+
+        if data == "adm:ads_limits":
+            state.admin_prompts[event.sender_id] = AdminPrompt("awaiting_ads_limits", msg_id)
+            await state.bot_api.edit_or_send(
+                chat_id,
+                "🎁 <b>Ad Reward Settings</b>\n\n"
+                "Format: <code>bonus_downloads_per_ad | max_ads_per_day</code>\n"
+                "Example: <code>1 | 5</code>",
+                message_id=msg_id,
+                buttons=[[btn_cb("❌ Cancel", "adm:set_ads", style="danger")]],
             )
             await event.answer()
             return

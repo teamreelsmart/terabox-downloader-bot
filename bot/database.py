@@ -59,6 +59,11 @@ class BotSettings:
     welcome_text: str
     support_url: str
     maintenance_mode: bool
+    ads_enabled: bool = False
+    adsgram_block_id: str = ""
+    adsgram_debug: bool = False
+    bonus_per_ad: int = 1
+    max_bonus_ads_per_day: int = 5
 
     @property
     def free_max_file_size_bytes(self) -> int:
@@ -82,6 +87,8 @@ class UserRecord:
     total_downloads: int
     total_bytes: int
     language: str = "hinglish"
+    bonus_downloads: int = 0
+    ads_watched_today: int = 0
 
 
 @dataclass
@@ -110,6 +117,7 @@ class StreamTokenRecord:
     is_limit_stream: bool
     thumbnail: str | None
     expires_at: datetime
+    ad_unlocked: bool = False
 
 
 @dataclass
@@ -157,6 +165,7 @@ class Database:
         default_free_max_mb: int = 500,
         default_premium_max_mb: int = 2000,
         default_force_join: tuple[str, ...] = (),
+        default_adsgram_block_id: str = "",
     ) -> None:
         self._client = AsyncMongoClient(self._uri)
         self._db = self._client[self._db_name]
@@ -182,6 +191,11 @@ class Database:
                     "welcome_text": "",
                     "support_url": "",
                     "maintenance_mode": False,
+                    "ads_enabled": bool(default_adsgram_block_id),
+                    "adsgram_block_id": default_adsgram_block_id,
+                    "adsgram_debug": False,
+                    "bonus_per_ad": 1,
+                    "max_bonus_ads_per_day": 5,
                 }
             },
             upsert=True,
@@ -219,6 +233,11 @@ class Database:
             welcome_text=str(doc.get("welcome_text") or ""),
             support_url=str(doc.get("support_url") or ""),
             maintenance_mode=bool(doc.get("maintenance_mode", False)),
+            ads_enabled=bool(doc.get("ads_enabled", False)),
+            adsgram_block_id=str(doc.get("adsgram_block_id") or ""),
+            adsgram_debug=bool(doc.get("adsgram_debug", False)),
+            bonus_per_ad=max(1, int(doc.get("bonus_per_ad") or 1)),
+            max_bonus_ads_per_day=max(1, int(doc.get("max_bonus_ads_per_day") or 5)),
         )
 
     async def update_settings(self, **fields: Any) -> BotSettings:
@@ -250,6 +269,8 @@ class Database:
             total_downloads=int(doc.get("total_downloads", 0)),
             total_bytes=int(doc.get("total_bytes", 0)),
             language=lang,
+            bonus_downloads=int(doc.get("bonus_downloads", 0)),
+            ads_watched_today=int(doc.get("ads_watched_today", 0)),
         )
 
     async def _refresh_user_doc(self, doc: dict[str, Any]) -> UserRecord:
@@ -259,6 +280,8 @@ class Database:
 
         if doc.get("last_reset_date") != today:
             updates["daily_count"] = 0
+            updates["bonus_downloads"] = 0
+            updates["ads_watched_today"] = 0
             updates["last_reset_date"] = today
 
         premium_until = _ensure_utc(doc.get("premium_until"))
@@ -301,6 +324,8 @@ class Database:
                     "last_reset_date": today,
                     "total_downloads": 0,
                     "total_bytes": 0,
+                    "bonus_downloads": 0,
+                    "ads_watched_today": 0,
                     "language": "hinglish",
                     "created_at": now,
                 },
@@ -382,6 +407,34 @@ class Database:
             return_document=ReturnDocument.AFTER,
         )
         return self._doc_to_user(doc)
+
+    async def grant_ad_bonus(
+        self, user_id: int, bonus_amount: int, max_ads_per_day: int
+    ) -> tuple[bool, UserRecord]:
+        """Grant bonus download credits after watching a rewarded ad."""
+        user = await self.upsert_user(user_id)
+        if user.ads_watched_today >= max_ads_per_day:
+            return False, user
+        now = _utc_now()
+        doc = await self.db.users.find_one_and_update(
+            {
+                "_id": user_id,
+                "ads_watched_today": {"$lt": max_ads_per_day},
+            },
+            {
+                "$inc": {
+                    "bonus_downloads": max(1, bonus_amount),
+                    "ads_watched_today": 1,
+                },
+                "$set": {"updated_at": now},
+            },
+            return_document=ReturnDocument.AFTER,
+        )
+        if doc is None:
+            latest = await self.get_user(user_id)
+            assert latest is not None
+            return False, latest
+        return True, self._doc_to_user(doc)
 
     async def get_all_non_banned_user_ids(self) -> list[int]:
         cursor = self.db.users.find({"is_banned": {"$ne": True}}, {"_id": 1})
@@ -525,6 +578,7 @@ class Database:
                 "duration": duration,
                 "is_limit_stream": is_limit_stream,
                 "thumbnail": thumbnail,
+                "ad_unlocked": False,
                 "expires_at": _utc_now() + timedelta(hours=ttl_hours),
             }
         )
@@ -558,7 +612,15 @@ class Database:
             is_limit_stream=bool(doc.get("is_limit_stream", True)),
             thumbnail=doc.get("thumbnail"),
             expires_at=expires_at,
+            ad_unlocked=bool(doc.get("ad_unlocked", False)),
         )
+
+    async def mark_stream_unlocked(self, token: str) -> bool:
+        res = await self.db.stream_tokens.update_one(
+            {"_id": token},
+            {"$set": {"ad_unlocked": True}},
+        )
+        return res.matched_count > 0
 
     # ------------------------------------------------------------------
     # UPI Payment Requests
