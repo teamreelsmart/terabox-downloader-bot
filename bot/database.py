@@ -1,0 +1,631 @@
+"""Async MongoDB persistence via PyMongo's native AsyncMongoClient."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Any
+from uuid import uuid4
+
+from pymongo import AsyncMongoClient, ReturnDocument
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _today_str() -> str:
+    return _utc_now().strftime("%Y-%m-%d")
+
+
+def _month_str() -> str:
+    return _utc_now().strftime("%Y-%m")
+
+
+def _ensure_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def mask_api_key(key: str) -> str:
+    """Return a safely masked representation of an API key for UI display."""
+    if len(key) <= 10:
+        return "*" * len(key)
+    return f"{key[:7]}...{key[-4:]}"
+
+
+DEFAULT_FILE_CAPTION = (
+    "🎬 <b>{file_name}</b>\n\n"
+    "📦 <b>ꜱɪᴢᴇ:</b> {size}\n"
+    "🎞 <b>ǫᴜᴀʟɪᴛʏ:</b> {quality} | ⏱ {duration}"
+)
+
+
+@dataclass
+class BotSettings:
+    upi_id: str
+    upi_name: str
+    premium_price_inr: int
+    premium_days: int
+    free_daily_limit: int
+    free_max_file_size_mb: int
+    premium_max_file_size_mb: int
+    force_join_channels: list[str]
+    file_caption: str
+    auto_delete_seconds: int
+    welcome_text: str
+    support_url: str
+    maintenance_mode: bool
+
+    @property
+    def free_max_file_size_bytes(self) -> int:
+        return self.free_max_file_size_mb * 1024 * 1024
+
+    @property
+    def premium_max_file_size_bytes(self) -> int:
+        return self.premium_max_file_size_mb * 1024 * 1024
+
+
+@dataclass
+class UserRecord:
+    user_id: int
+    username: str | None
+    first_name: str | None
+    is_banned: bool
+    is_premium: bool
+    premium_until: datetime | None
+    daily_count: int
+    last_reset_date: str
+    total_downloads: int
+    total_bytes: int
+
+
+@dataclass
+class ApiKeyRecord:
+    id: str
+    api_key: str
+    label: str
+    is_active: bool
+    monthly_requests: int
+    last_credits_remaining: str | None
+    last_used_at: datetime | None
+    created_at: datetime
+
+
+@dataclass
+class StreamTokenRecord:
+    token: str
+    user_id: int
+    title: str
+    quality: str
+    stream_url: str
+    thumbnail: str | None
+    expires_at: datetime
+
+
+@dataclass
+class PaymentRequestRecord:
+    id: str
+    user_id: int
+    username: str | None
+    first_name: str | None
+    amount_inr: int
+    days: int
+    status: str
+    created_at: datetime
+    reviewed_by: int | None = None
+    reviewed_at: datetime | None = None
+
+
+@dataclass
+class BotStats:
+    total_users: int
+    active_today: int
+    premium_users: int
+    banned_users: int
+    pending_payments: int
+    total_downloads: int
+    total_bytes: int
+    total_api_keys: int
+    active_key_label: str | None
+    active_key_monthly_requests: int
+    active_key_credits: str | None
+
+
+class Database:
+    """Async MongoDB data layer."""
+
+    def __init__(self, mongodb_uri: str, db_name: str) -> None:
+        self._uri = mongodb_uri
+        self._db_name = db_name
+        self._client: AsyncMongoClient | None = None
+        self._db: Any = None
+
+    async def connect(
+        self,
+        *,
+        default_free_daily_limit: int = 5,
+        default_free_max_mb: int = 500,
+        default_premium_max_mb: int = 2000,
+        default_force_join: tuple[str, ...] = (),
+    ) -> None:
+        self._client = AsyncMongoClient(self._uri)
+        self._db = self._client[self._db_name]
+
+        await self._db.api_keys.create_index("api_key", unique=True)
+        await self._db.stream_tokens.create_index("expires_at", expireAfterSeconds=0)
+        await self._db.payment_requests.create_index([("user_id", 1), ("status", 1)])
+
+        await self._db.settings.update_one(
+            {"_id": "bot_config"},
+            {
+                "$setOnInsert": {
+                    "upi_id": "",
+                    "upi_name": "TeraBox Premium",
+                    "premium_price_inr": 50,
+                    "premium_days": 30,
+                    "free_daily_limit": default_free_daily_limit,
+                    "free_max_file_size_mb": default_free_max_mb,
+                    "premium_max_file_size_mb": default_premium_max_mb,
+                    "force_join_channels": list(default_force_join),
+                    "file_caption": DEFAULT_FILE_CAPTION,
+                    "auto_delete_seconds": 0,
+                    "welcome_text": "",
+                    "support_url": "",
+                    "maintenance_mode": False,
+                }
+            },
+            upsert=True,
+        )
+
+    async def close(self) -> None:
+        if self._client is not None:
+            await self._client.close()
+            self._client = None
+            self._db = None
+
+    @property
+    def db(self) -> Any:
+        if self._db is None:
+            raise RuntimeError("MongoDB is not connected.")
+        return self._db
+
+    # ------------------------------------------------------------------
+    # Live Customizable Settings
+    # ------------------------------------------------------------------
+
+    async def get_settings(self) -> BotSettings:
+        doc = await self.db.settings.find_one({"_id": "bot_config"}) or {}
+        return BotSettings(
+            upi_id=str(doc.get("upi_id") or ""),
+            upi_name=str(doc.get("upi_name") or "TeraBox Premium"),
+            premium_price_inr=int(doc.get("premium_price_inr") or 50),
+            premium_days=int(doc.get("premium_days") or 30),
+            free_daily_limit=int(doc.get("free_daily_limit") or 5),
+            free_max_file_size_mb=int(doc.get("free_max_file_size_mb") or 500),
+            premium_max_file_size_mb=int(doc.get("premium_max_file_size_mb") or 2000),
+            force_join_channels=list(doc.get("force_join_channels") or []),
+            file_caption=str(doc.get("file_caption") or DEFAULT_FILE_CAPTION),
+            auto_delete_seconds=int(doc.get("auto_delete_seconds") or 0),
+            welcome_text=str(doc.get("welcome_text") or ""),
+            support_url=str(doc.get("support_url") or ""),
+            maintenance_mode=bool(doc.get("maintenance_mode", False)),
+        )
+
+    async def update_settings(self, **fields: Any) -> BotSettings:
+        if fields:
+            await self.db.settings.update_one(
+                {"_id": "bot_config"},
+                {"$set": fields},
+                upsert=True,
+            )
+        return await self.get_settings()
+
+    # ------------------------------------------------------------------
+    # Users, Daily Quotas & Premium Plans
+    # ------------------------------------------------------------------
+
+    def _doc_to_user(self, doc: dict[str, Any]) -> UserRecord:
+        return UserRecord(
+            user_id=int(doc["_id"]),
+            username=doc.get("username"),
+            first_name=doc.get("first_name"),
+            is_banned=bool(doc.get("is_banned", False)),
+            is_premium=bool(doc.get("is_premium", False)),
+            premium_until=_ensure_utc(doc.get("premium_until")),
+            daily_count=int(doc.get("daily_count", 0)),
+            last_reset_date=str(doc.get("last_reset_date") or _today_str()),
+            total_downloads=int(doc.get("total_downloads", 0)),
+            total_bytes=int(doc.get("total_bytes", 0)),
+        )
+
+    async def _refresh_user_doc(self, doc: dict[str, Any]) -> UserRecord:
+        now = _utc_now()
+        today = now.strftime("%Y-%m-%d")
+        updates: dict[str, Any] = {}
+
+        if doc.get("last_reset_date") != today:
+            updates["daily_count"] = 0
+            updates["last_reset_date"] = today
+
+        premium_until = _ensure_utc(doc.get("premium_until"))
+        if doc.get("is_premium") and premium_until is not None and premium_until <= now:
+            updates["is_premium"] = False
+            updates["premium_until"] = None
+
+        if updates:
+            updates["updated_at"] = now
+            doc = await self.db.users.find_one_and_update(
+                {"_id": doc["_id"]},
+                {"$set": updates},
+                return_document=ReturnDocument.AFTER,
+            )
+        return self._doc_to_user(doc)
+
+    async def upsert_user(
+        self,
+        user_id: int,
+        username: str | None = None,
+        first_name: str | None = None,
+    ) -> UserRecord:
+        now = _utc_now()
+        today = now.strftime("%Y-%m-%d")
+        set_fields: dict[str, Any] = {"updated_at": now}
+        if username is not None:
+            set_fields["username"] = username
+        if first_name is not None:
+            set_fields["first_name"] = first_name
+
+        doc = await self.db.users.find_one_and_update(
+            {"_id": user_id},
+            {
+                "$set": set_fields,
+                "$setOnInsert": {
+                    "is_banned": False,
+                    "is_premium": False,
+                    "premium_until": None,
+                    "daily_count": 0,
+                    "last_reset_date": today,
+                    "total_downloads": 0,
+                    "total_bytes": 0,
+                    "created_at": now,
+                },
+            },
+            upsert=True,
+            return_document=ReturnDocument.AFTER,
+        )
+        return await self._refresh_user_doc(doc)
+
+    async def get_user(self, user_id: int) -> UserRecord | None:
+        doc = await self.db.users.find_one({"_id": user_id})
+        if doc is None:
+            return None
+        return await self._refresh_user_doc(doc)
+
+    async def record_download(self, user_id: int, file_size_bytes: int) -> None:
+        user = await self.get_user(user_id)
+        if user is None:
+            return
+        now = _utc_now()
+        await self.db.users.update_one(
+            {"_id": user_id},
+            {
+                "$inc": {
+                    "daily_count": 1,
+                    "total_downloads": 1,
+                    "total_bytes": max(0, int(file_size_bytes)),
+                },
+                "$set": {
+                    "last_reset_date": now.strftime("%Y-%m-%d"),
+                    "updated_at": now,
+                },
+            },
+        )
+
+    async def set_premium(self, user_id: int, days: int) -> UserRecord:
+        await self.upsert_user(user_id)
+        now = _utc_now()
+        premium_until = (now + timedelta(days=days)) if days > 0 else None
+        doc = await self.db.users.find_one_and_update(
+            {"_id": user_id},
+            {
+                "$set": {
+                    "is_premium": True,
+                    "premium_until": premium_until,
+                    "updated_at": now,
+                }
+            },
+            return_document=ReturnDocument.AFTER,
+        )
+        return self._doc_to_user(doc)
+
+    async def remove_premium(self, user_id: int) -> bool:
+        res = await self.db.users.update_one(
+            {"_id": user_id},
+            {
+                "$set": {
+                    "is_premium": False,
+                    "premium_until": None,
+                    "updated_at": _utc_now(),
+                }
+            },
+        )
+        return res.matched_count > 0
+
+    async def set_ban(self, user_id: int, banned: bool) -> None:
+        await self.upsert_user(user_id)
+        await self.db.users.update_one(
+            {"_id": user_id},
+            {"$set": {"is_banned": bool(banned), "updated_at": _utc_now()}},
+        )
+
+    async def get_all_non_banned_user_ids(self) -> list[int]:
+        cursor = self.db.users.find({"is_banned": {"$ne": True}}, {"_id": 1})
+        docs = await cursor.to_list(length=None)
+        return [int(d["_id"]) for d in docs]
+
+    # ------------------------------------------------------------------
+    # Multi-API Key Management (One Active Key at a Time + Monthly Usage)
+    # ------------------------------------------------------------------
+
+    def _doc_to_api_key(
+        self, doc: dict[str, Any], month_key: str
+    ) -> ApiKeyRecord:
+        usage_map = doc.get("monthly_usage") or {}
+        return ApiKeyRecord(
+            id=str(doc["_id"]),
+            api_key=str(doc["api_key"]),
+            label=str(doc.get("label") or ""),
+            is_active=bool(doc.get("is_active", False)),
+            monthly_requests=int(usage_map.get(month_key, 0)),
+            last_credits_remaining=doc.get("last_credits_remaining"),
+            last_used_at=_ensure_utc(doc.get("last_used_at")),
+            created_at=_ensure_utc(doc.get("created_at")) or _utc_now(),
+        )
+
+    async def add_api_key(
+        self, api_key: str, label: str = "", activate: bool | None = None
+    ) -> ApiKeyRecord:
+        cleaned_key = api_key.strip()
+        cleaned_label = label.strip() or f"Key-{cleaned_key[-4:]}"
+        existing_count = await self.db.api_keys.count_documents({})
+        should_activate = (existing_count == 0) if activate is None else activate
+
+        if should_activate:
+            await self.db.api_keys.update_many({}, {"$set": {"is_active": False}})
+
+        key_id = uuid4().hex[:8]
+        doc = {
+            "_id": key_id,
+            "api_key": cleaned_key,
+            "label": cleaned_label,
+            "is_active": bool(should_activate),
+            "monthly_usage": {},
+            "last_credits_remaining": None,
+            "last_used_at": None,
+            "created_at": _utc_now(),
+        }
+        await self.db.api_keys.insert_one(doc)
+        return self._doc_to_api_key(doc, _month_str())
+
+    async def list_api_keys(
+        self, month_key: str | None = None
+    ) -> list[ApiKeyRecord]:
+        target_month = month_key or _month_str()
+        cursor = self.db.api_keys.find().sort(
+            [("is_active", -1), ("created_at", 1)]
+        )
+        docs = await cursor.to_list(length=None)
+        return [self._doc_to_api_key(d, target_month) for d in docs]
+
+    async def get_api_key_by_id(
+        self, key_id: str, month_key: str | None = None
+    ) -> ApiKeyRecord | None:
+        doc = await self.db.api_keys.find_one({"_id": key_id})
+        if doc is None:
+            return None
+        return self._doc_to_api_key(doc, month_key or _month_str())
+
+    async def get_active_api_key(
+        self, month_key: str | None = None
+    ) -> ApiKeyRecord | None:
+        doc = await self.db.api_keys.find_one({"is_active": True})
+        if doc is None:
+            return None
+        return self._doc_to_api_key(doc, month_key or _month_str())
+
+    async def set_active_api_key(self, key_id: str) -> bool:
+        target = await self.db.api_keys.find_one({"_id": key_id})
+        if target is None:
+            return False
+        await self.db.api_keys.update_many({}, {"$set": {"is_active": False}})
+        await self.db.api_keys.update_one(
+            {"_id": key_id}, {"$set": {"is_active": True}}
+        )
+        return True
+
+    async def deactivate_all_api_keys(self) -> None:
+        await self.db.api_keys.update_many({}, {"$set": {"is_active": False}})
+
+    async def delete_api_key(self, key_id: str) -> bool:
+        res = await self.db.api_keys.delete_one({"_id": key_id})
+        return res.deleted_count > 0
+
+    async def record_api_key_usage(
+        self,
+        key_id: str,
+        credits_remaining: str | None = None,
+        month_key: str | None = None,
+    ) -> None:
+        target_month = month_key or _month_str()
+        update_doc: dict[str, Any] = {
+            "$inc": {f"monthly_usage.{target_month}": 1},
+            "$set": {"last_used_at": _utc_now()},
+        }
+        if credits_remaining is not None:
+            update_doc["$set"]["last_credits_remaining"] = credits_remaining
+
+        await self.db.api_keys.update_one({"_id": key_id}, update_doc)
+
+    # ------------------------------------------------------------------
+    # Mini App Stream Tokens (TTL auto-cleanup)
+    # ------------------------------------------------------------------
+
+    async def create_stream_token(
+        self,
+        *,
+        user_id: int,
+        title: str,
+        quality: str,
+        stream_url: str,
+        thumbnail: str | None = None,
+        ttl_hours: int = 6,
+    ) -> str:
+        token = uuid4().hex[:16]
+        await self.db.stream_tokens.insert_one(
+            {
+                "_id": token,
+                "user_id": user_id,
+                "title": title,
+                "quality": quality,
+                "stream_url": stream_url,
+                "thumbnail": thumbnail,
+                "expires_at": _utc_now() + timedelta(hours=ttl_hours),
+            }
+        )
+        return token
+
+    async def get_stream_token(self, token: str) -> StreamTokenRecord | None:
+        doc = await self.db.stream_tokens.find_one({"_id": token})
+        if doc is None:
+            return None
+        expires_at = _ensure_utc(doc.get("expires_at")) or _utc_now()
+        if expires_at <= _utc_now():
+            return None
+        return StreamTokenRecord(
+            token=str(doc["_id"]),
+            user_id=int(doc["user_id"]),
+            title=str(doc["title"]),
+            quality=str(doc["quality"]),
+            stream_url=str(doc["stream_url"]),
+            thumbnail=doc.get("thumbnail"),
+            expires_at=expires_at,
+        )
+
+    # ------------------------------------------------------------------
+    # UPI Payment Requests
+    # ------------------------------------------------------------------
+
+    def _doc_to_payment(self, doc: dict[str, Any]) -> PaymentRequestRecord:
+        return PaymentRequestRecord(
+            id=str(doc["_id"]),
+            user_id=int(doc["user_id"]),
+            username=doc.get("username"),
+            first_name=doc.get("first_name"),
+            amount_inr=int(doc["amount_inr"]),
+            days=int(doc["days"]),
+            status=str(doc["status"]),
+            created_at=_ensure_utc(doc.get("created_at")) or _utc_now(),
+            reviewed_by=doc.get("reviewed_by"),
+            reviewed_at=_ensure_utc(doc.get("reviewed_at")),
+        )
+
+    async def create_payment_request(
+        self,
+        *,
+        user_id: int,
+        username: str | None,
+        first_name: str | None,
+        amount_inr: int,
+        days: int,
+    ) -> PaymentRequestRecord:
+        req_id = uuid4().hex[:10]
+        doc = {
+            "_id": req_id,
+            "user_id": user_id,
+            "username": username,
+            "first_name": first_name,
+            "amount_inr": amount_inr,
+            "days": days,
+            "status": "pending",
+            "created_at": _utc_now(),
+            "reviewed_by": None,
+            "reviewed_at": None,
+        }
+        await self.db.payment_requests.insert_one(doc)
+        return self._doc_to_payment(doc)
+
+    async def get_payment_request(self, req_id: str) -> PaymentRequestRecord | None:
+        doc = await self.db.payment_requests.find_one({"_id": req_id})
+        return self._doc_to_payment(doc) if doc else None
+
+    async def resolve_payment_request(
+        self, req_id: str, status: str, admin_id: int
+    ) -> PaymentRequestRecord | None:
+        doc = await self.db.payment_requests.find_one_and_update(
+            {"_id": req_id, "status": "pending"},
+            {
+                "$set": {
+                    "status": status,
+                    "reviewed_by": admin_id,
+                    "reviewed_at": _utc_now(),
+                }
+            },
+            return_document=ReturnDocument.AFTER,
+        )
+        return self._doc_to_payment(doc) if doc else None
+
+    # ------------------------------------------------------------------
+    # Aggregated Statistics
+    # ------------------------------------------------------------------
+
+    async def get_stats(self) -> BotStats:
+        today = _today_str()
+        total_users = await self.db.users.count_documents({})
+        active_today = await self.db.users.count_documents(
+            {"last_reset_date": today, "daily_count": {"$gt": 0}}
+        )
+        premium_users = await self.db.users.count_documents({"is_premium": True})
+        banned_users = await self.db.users.count_documents({"is_banned": True})
+        pending_payments = await self.db.payment_requests.count_documents(
+            {"status": "pending"}
+        )
+
+        agg = await self.db.users.aggregate(
+            [
+                {
+                    "$group": {
+                        "_id": None,
+                        "total_downloads": {"$sum": "$total_downloads"},
+                        "total_bytes": {"$sum": "$total_bytes"},
+                    }
+                }
+            ]
+        )
+        agg_list = await agg.to_list(length=1)
+        total_downloads = int(agg_list[0]["total_downloads"]) if agg_list else 0
+        total_bytes = int(agg_list[0]["total_bytes"]) if agg_list else 0
+
+        total_api_keys = await self.db.api_keys.count_documents({})
+        active_key = await self.get_active_api_key()
+
+        return BotStats(
+            total_users=total_users,
+            active_today=active_today,
+            premium_users=premium_users,
+            banned_users=banned_users,
+            pending_payments=pending_payments,
+            total_downloads=total_downloads,
+            total_bytes=total_bytes,
+            total_api_keys=total_api_keys,
+            active_key_label=active_key.label if active_key else None,
+            active_key_monthly_requests=(
+                active_key.monthly_requests if active_key else 0
+            ),
+            active_key_credits=(
+                active_key.last_credits_remaining if active_key else None
+            ),
+        )

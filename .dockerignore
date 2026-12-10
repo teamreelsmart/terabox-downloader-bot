@@ -1,0 +1,12 @@
+.git/
+.github/
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.env
+data/
+downloads/
+*.session
+*.session-journal
+tests/
