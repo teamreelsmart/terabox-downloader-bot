@@ -6,6 +6,7 @@ import base64
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import hashlib
+import re
 from typing import Any
 from uuid import uuid4
 
@@ -860,14 +861,20 @@ class Database:
         return self._doc_to_saved_video(doc)
 
     async def list_saved_videos(
-        self, page: int = 1, per_page: int = 10
+        self, page: int = 1, per_page: int = 10, query: str = ""
     ) -> tuple[list[SavedVideoRecord], int]:
         page = max(1, page)
         per_page = max(1, min(50, per_page))
-        total = await self.db.saved_videos.count_documents({})
+        cleaned_q = query.strip()
+        filt: dict[str, Any] = (
+            {"name": {"$regex": re.escape(cleaned_q), "$options": "i"}}
+            if cleaned_q
+            else {}
+        )
+        total = await self.db.saved_videos.count_documents(filt)
         skip = (page - 1) * per_page
         cursor = (
-            self.db.saved_videos.find({}, {"thumb_b64": 0})
+            self.db.saved_videos.find(filt, {"thumb_b64": 0})
             .sort([("created_at", -1)])
             .skip(skip)
             .limit(per_page)

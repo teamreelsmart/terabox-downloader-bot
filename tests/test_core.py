@@ -25,7 +25,11 @@ from bot.terabox_api import (
     pick_lowest_quality_stream,
     sort_stream_qualities,
 )
-from bot.webapp import _render_browse_html, verify_telegram_init_data
+from bot.webapp import (
+    _render_browse_html,
+    _render_miniapp_home_html,
+    verify_telegram_init_data,
+)
 
 SAMPLE_RESPONSE = {
     "status": "success",
@@ -201,6 +205,12 @@ class TestCoreLogic(unittest.TestCase):
         self.assertIn("/miniapp/api/videos", html)
         self.assertIn("/miniapp/api/play-saved", html)
         self.assertIn("Watch More Videos", html)
+
+        hub = _render_miniapp_home_html("TeraboxDownloaderZRBot")
+        self.assertIn("TeraBox Video Hub", hub)
+        self.assertIn("/miniapp/api/resolve-link", hub)
+        self.assertIn("Search saved videos", hub)
+        self.assertIn("TeraboxDownloaderZRBot", hub)
 
     def test_quota_exhausted_detection(self) -> None:
         self.assertTrue(_looks_like_quota_exhausted("HTTP 402: Credits exhausted"))
