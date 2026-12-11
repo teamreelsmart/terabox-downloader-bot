@@ -171,7 +171,7 @@ def _render_settings_view(
     upi_str = settings.upi_id or "Not Set"
     maint_str = "🔴 ON" if settings.maintenance_mode else "🟢 OFF"
     ads_str = (
-        f"🟢 ON (Block: {settings.adsgram_block_id or 'Unset'})"
+        f"🟢 ON (Zone: {settings.monetag_zone_id or 'Unset'} | {settings.monetag_format})"
         if settings.ads_enabled
         else "⚫ OFF"
     )
@@ -183,7 +183,7 @@ def _render_settings_view(
         f"💎 <b>Premium Plan:</b> ₹{settings.premium_price_inr} / {settings.premium_days} days\n"
         f"📏 <b>Free Limit:</b> {settings.free_daily_limit}/day | "
         f"Free Max: {settings.free_max_file_size_mb} MB | Prem Max: {settings.premium_max_file_size_mb} MB\n"
-        f"📺 <b>AdsGram Ads:</b> {escape(ads_str)}\n"
+        f"📺 <b>Monetag Ads:</b> {escape(ads_str)}\n"
         f"⏱ <b>Stream Cache:</b> {settings.stream_cache_minutes} min "
         f"({'Always API' if settings.stream_cache_minutes == 0 else 'Smart Cache'})\n"
         f"🗂 <b>Archive Channel:</b> <code>{escape(settings.log_channel_id or 'Not Set')}</code>\n"
@@ -205,7 +205,7 @@ def _render_settings_view(
         ],
         [
             btn_cb("📏 Daily & Size Limits", "adm:set_limits", style="primary"),
-            btn_cb("📺 AdsGram Settings", "adm:set_ads", style="primary"),
+            btn_cb("📺 Monetag Ads", "adm:set_ads", style="primary"),
         ],
         [
             btn_cb("🗂 Archive Channel", "adm:set_log_channel"),
@@ -265,25 +265,24 @@ def _render_ads_view(
         if public_base_url
         else "https://<YOUR_APP_DOMAIN>/miniapp"
     )
-    reward_url = (
-        f"{public_base_url}/adsgram/reward?userid=[userId]"
-        if public_base_url
-        else "https://<YOUR_APP_DOMAIN>/adsgram/reward?userid=[userId]"
-    )
     status_str = "🟢 ON" if settings.ads_enabled else "⚫ OFF"
-    debug_str = "🧪 ON (Test Ads)" if settings.adsgram_debug else "🚀 OFF (Live Ads)"
-    block_str = settings.adsgram_block_id or "Not Set"
+    zone_str = settings.monetag_zone_id or "Not Set"
+    fmt_labels = {
+        "interstitial": "🎬 Rewarded Interstitial (Recommended)",
+        "pop": "⚡ Rewarded Popup (High CPM)",
+        "hybrid": "🔥 Hybrid (Rewarded + In-App)",
+    }
+    fmt_str = fmt_labels.get(settings.monetag_format, fmt_labels["interstitial"])
 
     text = (
-        f"📺 <b>{small_caps('AdsGram Monetization Settings')}</b>\n"
+        f"📺 <b>{small_caps('Monetag Ads Settings')}</b>\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
         f"📡 <b>Status:</b> {status_str}\n"
-        f"🔑 <b>Block ID:</b> <code>{escape(block_str)}</code>\n"
-        f"🧪 <b>Debug Mode:</b> {debug_str}\n"
+        f"🔑 <b>Zone ID:</b> <code>{escape(zone_str)}</code>\n"
+        f"🎯 <b>Ad Format:</b> {escape(fmt_str)}\n"
         f"🎁 <b>Reward:</b> +{settings.bonus_per_ad} download / ad "
         f"(Max {settings.max_bonus_ads_per_day} ads/day)\n\n"
-        f"🌐 <b>Mini App URL (for BotFather &amp; AdsGram):</b>\n<code>{escape(miniapp_url)}</code>\n\n"
-        f"🔁 <b>Optional S2S Reward URL:</b>\n<code>{escape(reward_url)}</code>"
+        f"🌐 <b>Mini App URL (BotFather &amp; Monetag):</b>\n<code>{escape(miniapp_url)}</code>"
     )
     buttons = [
         [
@@ -292,17 +291,29 @@ def _render_ads_view(
                 "adm:ads_toggle",
                 style="danger" if settings.ads_enabled else "success",
             ),
-            btn_cb("🔑 Set Block ID", "adm:ads_block", style="primary"),
+            btn_cb("🔑 Set Zone ID", "adm:ads_zone", style="primary"),
         ],
         [
             btn_cb(
-                f"🧪 Debug: {'ON' if settings.adsgram_debug else 'OFF'}",
-                "adm:ads_debug",
-                style="primary",
+                "🎬 Interstitial",
+                "adm:ads_fmt:interstitial",
+                style="success" if settings.monetag_format == "interstitial" else None,
             ),
-            btn_cb("🎁 Bonus & Max Ads", "adm:ads_limits"),
+            btn_cb(
+                "⚡ Popup",
+                "adm:ads_fmt:pop",
+                style="success" if settings.monetag_format == "pop" else None,
+            ),
+            btn_cb(
+                "🔥 Hybrid",
+                "adm:ads_fmt:hybrid",
+                style="success" if settings.monetag_format == "hybrid" else None,
+            ),
         ],
-        [btn_cb("⬅️ Back", "adm:settings")],
+        [
+            btn_cb("🎁 Bonus & Max Ads", "adm:ads_limits"),
+            btn_cb("⬅️ Back", "adm:settings"),
+        ],
     ]
     return text, buttons
 
@@ -797,18 +808,18 @@ def register_admin_handlers(client: Any, state: AppState) -> None:
             )
             raise events.StopPropagation
 
-        if mode == "awaiting_ads_block":
-            block_id = "" if text.lower() in ("none", "off", "clear") else text.strip()
+        if mode == "awaiting_ads_zone":
+            zone_id = "" if text.lower() in ("none", "off", "clear") else text.strip()
             settings = await state.db.update_settings(
-                adsgram_block_id=block_id,
-                ads_enabled=bool(block_id),
+                monetag_zone_id=zone_id,
+                ads_enabled=bool(zone_id),
             )
             a_text, a_buttons = _render_ads_view(
                 settings, state.config.public_base_url
             )
             await state.bot_api.edit_or_send(
                 event.chat_id,
-                f"✅ AdsGram Block ID updated!\n\n{a_text}",
+                f"✅ Monetag Zone ID updated!\n\n{a_text}",
                 message_id=prompt.menu_msg_id,
                 buttons=a_buttons,
             )
@@ -1002,8 +1013,8 @@ def register_admin_handlers(client: Any, state: AppState) -> None:
 
         if data == "adm:ads_toggle":
             cur = await state.db.get_settings()
-            if not cur.ads_enabled and not cur.adsgram_block_id:
-                await event.answer("Pehle AdsGram Block ID set karein.", alert=True)
+            if not cur.ads_enabled and not cur.monetag_zone_id:
+                await event.answer("Pehle Monetag Zone ID set karein.", alert=True)
                 return
             settings = await state.db.update_settings(ads_enabled=not cur.ads_enabled)
             text, buttons = _render_ads_view(settings, state.config.public_base_url)
@@ -1013,26 +1024,25 @@ def register_admin_handlers(client: Any, state: AppState) -> None:
             await event.answer(f"Ads {'ON' if settings.ads_enabled else 'OFF'}")
             return
 
-        if data == "adm:ads_debug":
-            cur = await state.db.get_settings()
-            settings = await state.db.update_settings(
-                adsgram_debug=not cur.adsgram_debug
-            )
+        if data.startswith("adm:ads_fmt:"):
+            fmt = data.split(":")[2]
+            if fmt not in ("interstitial", "pop", "hybrid"):
+                await event.answer()
+                return
+            settings = await state.db.update_settings(monetag_format=fmt)
             text, buttons = _render_ads_view(settings, state.config.public_base_url)
             await state.bot_api.edit_or_send(
                 chat_id, text, message_id=msg_id, buttons=buttons
             )
-            await event.answer(
-                f"Debug mode {'ON' if settings.adsgram_debug else 'OFF'}"
-            )
+            await event.answer(f"Format set to {fmt}")
             return
 
-        if data == "adm:ads_block":
-            state.admin_prompts[event.sender_id] = AdminPrompt("awaiting_ads_block", msg_id)
+        if data == "adm:ads_zone":
+            state.admin_prompts[event.sender_id] = AdminPrompt("awaiting_ads_zone", msg_id)
             await state.bot_api.edit_or_send(
                 chat_id,
-                "🔑 <b>AdsGram Rewarded Block ID</b>\n\n"
-                "<code>partner.adsgram.ai</code> se mila numeric Block ID bhejein (e.g. <code>12345</code>).\n"
+                "🔑 <b>Monetag Zone ID</b>\n\n"
+                "Apna Monetag Zone ID bhejein (e.g. <code>12472272</code>).\n"
                 "<i>Clear karne ke liye</i> <code>clear</code> <i>bhejein.</i>",
                 message_id=msg_id,
                 buttons=[[btn_cb("❌ Cancel", "adm:set_ads", style="danger")]],

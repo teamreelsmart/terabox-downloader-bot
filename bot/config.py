@@ -52,7 +52,7 @@ class Config:
     port: int
     download_dir: Path
     session_path: Path
-    adsgram_block_id: str = ""
+    monetag_zone_id: str = "12472272"
     log_channel_id: str = ""
 
 
@@ -111,6 +111,6 @@ def load_config(env_file: str | Path | None = None) -> Config:
         port=int(os.getenv("PORT", "8000")),
         download_dir=download_dir,
         session_path=session_path,
-        adsgram_block_id=os.getenv("ADSGRAM_BLOCK_ID", "").strip(),
+        monetag_zone_id=os.getenv("MONETAG_ZONE_ID", "12472272").strip(),
         log_channel_id=os.getenv("LOG_CHANNEL_ID", "").strip(),
     )

@@ -8,7 +8,7 @@ A feature-rich Telegram bot built with **Telethon (MTProto up to 2 GB uploads)**
 - **Thumbnail & File Preview Before Download**: Sending a TeraBox link shows the thumbnail, file name, size, duration, and available stream qualities first, with `⬇️ Download File` and `▶️ Watch in Mini App` buttons.
 - **Upgraded Cinema Mini App Player, `/miniapp` Home & Watch More Feed**: Glassmorphic dark UI with `/miniapp` landing page, `/miniapp/browse` ("Watch More" latest-first catalog, 10 videos/page with thumbnail, size & quality), quality switcher pills, speed control, -10s/+10s seek, PiP, subtitle support, **📥 Download in Bot** deep-link, and **⛶ Full Size** mode.
 - **Auto-Save Links & Private Archive Channel**: Every submitted TeraBox video link & metadata is saved to MongoDB (`saved_videos`) for the Watch More feed and optionally backed up to a configured Private Channel (`LOG_CHANNEL_ID` or `/admin` → Archive Channel).
-- **AdsGram Rewarded Ads Ready (`/admin` → AdsGram Settings)**: Supports `sad.min.js` Rewarded Video ads with Telegram `initData` HMAC-SHA256 backend verification, bonus download credits (`+1` download/ad), ad-gated lowest-quality stream unlock, and live `blockId` / `debug` mode toggle from `/admin`.
+- **Monetag TMA Ads Ready (`/admin` → Monetag Ads)**: Supports Monetag `libtl.com/sdk.js` (`data-zone="12472272"`) with live format switching (**Rewarded Interstitial**, **Rewarded Popup**, or **Hybrid** + In-App Interstitial), Telegram `initData` HMAC-SHA256 backend verification, bonus download credits (`+1` download/ad), ad-gated lowest-quality stream unlock, and live Zone ID / ON-OFF toggles from `/admin`.
 - **2 GB Uploads & Streamable Videos**: Downloads TeraBox files to ephemeral storage with live progress bars, prepares `+faststart` MP4 & JPEG thumbnails via `ffmpeg`/`ffprobe`, and always auto-deletes temporary server files.
 - **xAPIverse Multi-API-Key Manager + Auto-Rotate** (`/admin`): Add multiple `xAPIverse-Key` accounts, view monthly (`YYYY-MM`) request counts and `free_credits_remaining`, keep **1 key ON** at a time, and optionally **auto-rotate** to the next key when credits run out.
 - **Permanent Thumbnails & Auto-Refresh Streams**: Saves compressed JPEG thumbnails to MongoDB (`/miniapp/thumb/<id>`), caches streams via `/admin` **Stream Cache** (`0` = always API, `30`/`60`/`120` min smart cache), and auto-refreshes expired stream links mid-playback.
@@ -56,6 +56,7 @@ A feature-rich Telegram bot built with **Telethon (MTProto up to 2 GB uploads)**
 | `MONGODB_URI` | Yes | MongoDB connection URI (MongoDB Atlas `mongodb+srv://...`) |
 | `MONGODB_DB_NAME` | No | Database name (default: `terabox_bot`) |
 | `PUBLIC_BASE_URL` | For Mini App | Public HTTPS URL of your Render/Koyeb app (no trailing `/`) |
+| `MONETAG_ZONE_ID` | No | Default Monetag TMA SDK Zone ID (default: `12472272`) |
 | `PORT` | No | Web server port (default: `8000`) |
 | `FORCE_JOIN_CHANNELS` | No | Initial comma-separated `@channel` or `-100...` IDs |
 | `DEFAULT_XAPIVERSE_KEY` | No | Optional initial `xAPIverse-Key` imported on first startup |

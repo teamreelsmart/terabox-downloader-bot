@@ -261,7 +261,7 @@ async def _build_limit_reached_response(
             player_url = f"{base_url}/miniapp/player?token={token}"
             btn_key = (
                 "btn_watch_ad_low_miniapp"
-                if (settings.ads_enabled and settings.adsgram_block_id)
+                if (settings.ads_enabled and settings.monetag_zone_id)
                 else "btn_watch_low_miniapp"
             )
             buttons.append(
@@ -280,7 +280,7 @@ async def _build_limit_reached_response(
     if (
         state.config.public_base_url.startswith("https://")
         and settings.ads_enabled
-        and settings.adsgram_block_id
+        and settings.monetag_zone_id
     ):
         buttons.append(
             [
@@ -457,7 +457,7 @@ async def _send_file_preview(
                 )
                 stream_btn_key = (
                     "btn_watch_ad_low_miniapp"
-                    if (settings.ads_enabled and settings.adsgram_block_id)
+                    if (settings.ads_enabled and settings.monetag_zone_id)
                     else "btn_watch_low_miniapp"
                 )
                 action_row.append(

@@ -211,6 +211,11 @@ class TestCoreLogic(unittest.TestCase):
         self.assertIn("/miniapp/api/resolve-link", hub)
         self.assertIn("Search saved videos", hub)
         self.assertIn("TeraboxDownloaderZRBot", hub)
+        self.assertIn("https://libtl.com/sdk.js", hub)
+        self.assertIn('data-zone="12472272"', hub)
+        self.assertIn('data-sdk="show_12472272"', hub)
+        self.assertNotIn("adsgram", hub.lower())
+        self.assertNotIn("sad.min.js", hub)
 
     def test_quota_exhausted_detection(self) -> None:
         self.assertTrue(_looks_like_quota_exhausted("HTTP 402: Credits exhausted"))

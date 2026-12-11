@@ -131,7 +131,7 @@ async def run_bot() -> None:
         default_free_max_mb=config.free_max_file_size_mb,
         default_premium_max_mb=config.premium_max_file_size_mb,
         default_force_join=config.force_join_channels,
-        default_adsgram_block_id=config.adsgram_block_id,
+        default_monetag_zone_id=config.monetag_zone_id,
         default_log_channel_id=config.log_channel_id,
     )
     logger.info("MongoDB connected.")

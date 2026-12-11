@@ -62,9 +62,9 @@ class BotSettings:
     welcome_text: str
     support_url: str
     maintenance_mode: bool
-    ads_enabled: bool = False
-    adsgram_block_id: str = ""
-    adsgram_debug: bool = False
+    ads_enabled: bool = True
+    monetag_zone_id: str = "12472272"
+    monetag_format: str = "interstitial"
     bonus_per_ad: int = 1
     max_bonus_ads_per_day: int = 5
     log_channel_id: str = ""
@@ -192,7 +192,7 @@ class Database:
         default_free_max_mb: int = 500,
         default_premium_max_mb: int = 2000,
         default_force_join: tuple[str, ...] = (),
-        default_adsgram_block_id: str = "",
+        default_monetag_zone_id: str = "12472272",
         default_log_channel_id: str = "",
     ) -> None:
         self._client = AsyncMongoClient(self._uri)
@@ -220,9 +220,9 @@ class Database:
                     "welcome_text": "",
                     "support_url": "",
                     "maintenance_mode": False,
-                    "ads_enabled": bool(default_adsgram_block_id),
-                    "adsgram_block_id": default_adsgram_block_id,
-                    "adsgram_debug": False,
+                    "ads_enabled": bool(default_monetag_zone_id),
+                    "monetag_zone_id": default_monetag_zone_id,
+                    "monetag_format": "interstitial",
                     "bonus_per_ad": 1,
                     "max_bonus_ads_per_day": 5,
                     "log_channel_id": default_log_channel_id,
@@ -232,6 +232,17 @@ class Database:
             },
             upsert=True,
         )
+        if default_monetag_zone_id:
+            await self._db.settings.update_one(
+                {"_id": "bot_config", "monetag_zone_id": {"$exists": False}},
+                {
+                    "$set": {
+                        "monetag_zone_id": default_monetag_zone_id,
+                        "monetag_format": "interstitial",
+                        "ads_enabled": True,
+                    }
+                },
+            )
 
     async def close(self) -> None:
         if self._client is not None:
@@ -265,9 +276,9 @@ class Database:
             welcome_text=str(doc.get("welcome_text") or ""),
             support_url=str(doc.get("support_url") or ""),
             maintenance_mode=bool(doc.get("maintenance_mode", False)),
-            ads_enabled=bool(doc.get("ads_enabled", False)),
-            adsgram_block_id=str(doc.get("adsgram_block_id") or ""),
-            adsgram_debug=bool(doc.get("adsgram_debug", False)),
+            ads_enabled=bool(doc.get("ads_enabled", True)),
+            monetag_zone_id=str(doc.get("monetag_zone_id") or "12472272"),
+            monetag_format=str(doc.get("monetag_format") or "interstitial"),
             bonus_per_ad=max(1, int(doc.get("bonus_per_ad") or 1)),
             max_bonus_ads_per_day=max(1, int(doc.get("max_bonus_ads_per_day") or 5)),
             log_channel_id=str(doc.get("log_channel_id") or ""),

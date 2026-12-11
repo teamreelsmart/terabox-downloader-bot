@@ -1,4 +1,4 @@
-"""Built-in aiohttp web server: health checks, /miniapp home, HLS player, and AdsGram."""
+"""Built-in aiohttp web server: health checks, /miniapp Video Hub, HLS player, and Monetag."""
 
 from __future__ import annotations
 
@@ -63,8 +63,31 @@ def verify_telegram_init_data(init_data: str, bot_token: str) -> dict[str, Any] 
         return None
 
 
-def _render_miniapp_home_html(bot_username: str = "") -> str:
+def _monetag_script_tag(zone_id: str, enabled: bool = True) -> str:
+    if not enabled:
+        return ""
+    clean_zone = "".join(ch for ch in (zone_id or "") if ch.isalnum() or ch in ("_", "-"))
+    if not clean_zone:
+        return ""
+    return (
+        f'<script src="https://libtl.com/sdk.js" '
+        f'data-zone="{escape(clean_zone)}" '
+        f'data-sdk="show_{escape(clean_zone)}"></script>'
+    )
+
+
+def _render_miniapp_home_html(
+    bot_username: str = "",
+    settings: BotSettings | None = None,
+) -> str:
     js_bot_username = json.dumps(bot_username)
+    ads_enabled = settings.ads_enabled if settings else True
+    zone_id = settings.monetag_zone_id if settings else "12472272"
+    monetag_format = settings.monetag_format if settings else "interstitial"
+    monetag_tag = _monetag_script_tag(zone_id, ads_enabled)
+    js_ads_enabled = json.dumps(bool(ads_enabled))
+    js_zone_id = json.dumps(zone_id)
+    js_monetag_format = json.dumps(monetag_format)
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -72,7 +95,7 @@ def _render_miniapp_home_html(bot_username: str = "") -> str:
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>TeraBox Video Hub</title>
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
-  <script src="https://sad.adsgram.ai/js/sad.min.js"></script>
+  {monetag_tag}
   <style>
     :root {{
       --bg: #060913;
@@ -443,9 +466,9 @@ def _render_miniapp_home_html(bot_username: str = "") -> str:
     let busy = false;
     let botUsername = defaultBotUsername;
     let appState = {{
-      ads_enabled: false,
-      adsgram_block_id: "",
-      adsgram_debug: false,
+      ads_enabled: {js_ads_enabled},
+      monetag_zone_id: {js_zone_id},
+      monetag_format: {js_monetag_format},
       bonus_per_ad: 1,
       max_bonus_ads_per_day: 5,
       ads_watched_today: 0
@@ -645,7 +668,7 @@ def _render_miniapp_home_html(bot_username: str = "") -> str:
       const adCard = document.getElementById("adCard");
       const btnWatchAd = document.getElementById("btnWatchAd");
       const adDesc = document.getElementById("adDesc");
-      if (!data.is_premium && data.ads_enabled && data.adsgram_block_id) {{
+      if (!data.is_premium && data.ads_enabled && data.monetag_zone_id) {{
         adCard.style.display = "block";
         const left = Math.max(0, data.max_bonus_ads_per_day - data.ads_watched_today);
         adDesc.textContent = `Watch an optional short ad for +${{data.bonus_per_ad}} extra download (${{left}} left today).`;
@@ -656,6 +679,17 @@ def _render_miniapp_home_html(bot_username: str = "") -> str:
       }}
     }}
 
+    async function runMonetagAd(zoneId, format) {{
+      const fn = window["show_" + zoneId];
+      if (typeof fn !== "function") {{
+        throw new Error("sdk_unavailable");
+      }}
+      if (format === "pop") {{
+        return await fn("pop");
+      }}
+      return await fn();
+    }}
+
     async function loadMe() {{
       if (!initData) return;
       try {{
@@ -664,23 +698,31 @@ def _render_miniapp_home_html(bot_username: str = "") -> str:
           headers: {{ "Content-Type": "application/json" }},
           body: JSON.stringify({{ initData }})
         }});
-        if (res.ok) applyAccountState(await res.json());
+        if (res.ok) {{
+          const data = await res.json();
+          applyAccountState(data);
+          if (!data.is_premium && data.ads_enabled && data.monetag_zone_id && data.monetag_format === "hybrid") {{
+            const fn = window["show_" + data.monetag_zone_id];
+            if (typeof fn === "function") {{
+              fn({{
+                type: "inApp",
+                inAppSettings: {{ frequency: 2, capping: 0.1, interval: 60, timeout: 5, everyPage: false }}
+              }}).catch(() => {{}});
+            }}
+          }}
+        }}
       }} catch (_e) {{}}
     }}
 
     document.getElementById("btnWatchAd").onclick = async () => {{
       const btnWatchAd = document.getElementById("btnWatchAd");
       const adStatus = document.getElementById("adStatus");
-      if (!window.Adsgram || !appState.adsgram_block_id) return;
+      if (!appState.monetag_zone_id) return;
       btnWatchAd.disabled = true;
       adStatus.style.color = "#60a5fa";
       adStatus.textContent = "⏳ Loading ad...";
       try {{
-        const controller = window.Adsgram.init({{
-          blockId: String(appState.adsgram_block_id),
-          debug: Boolean(appState.adsgram_debug)
-        }});
-        await controller.show();
+        await runMonetagAd(appState.monetag_zone_id, appState.monetag_format);
         const res = await fetch("/miniapp/api/reward-bonus", {{
           method: "POST",
           headers: {{ "Content-Type": "application/json" }},
@@ -698,7 +740,7 @@ def _render_miniapp_home_html(bot_username: str = "") -> str:
         }}
       }} catch (_err) {{
         adStatus.style.color = "#f87171";
-        adStatus.textContent = "❌ Ad closed before completion.";
+        adStatus.textContent = "❌ Ad closed or unavailable right now.";
         btnWatchAd.disabled = false;
       }}
     }};
@@ -735,12 +777,13 @@ def _render_player_html(
     needs_ad = bool(
         record.is_limit_stream
         and settings.ads_enabled
-        and settings.adsgram_block_id
+        and settings.monetag_zone_id
         and not record.ad_unlocked
     )
     js_needs_ad = json.dumps(needs_ad)
-    js_block_id = json.dumps(settings.adsgram_block_id)
-    js_ads_debug = json.dumps(settings.adsgram_debug)
+    js_zone_id = json.dumps(settings.monetag_zone_id)
+    js_monetag_format = json.dumps(settings.monetag_format)
+    monetag_tag = _monetag_script_tag(settings.monetag_zone_id, settings.ads_enabled)
 
     poster_attr = f'poster="{escape(record.thumbnail)}"' if record.thumbnail else ""
     track_html = (
@@ -776,7 +819,7 @@ def _render_player_html(
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>{safe_title}</title>
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
-  <script src="https://sad.adsgram.ai/js/sad.min.js"></script>
+  {monetag_tag}
   <script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
   <style>
     :root {{
@@ -1087,8 +1130,8 @@ def _render_player_html(
     let currentQuality = {js_initial_quality};
     let currentUrl = {js_initial_url};
     let lockedByAd = {js_needs_ad};
-    const adsBlockId = {js_block_id};
-    const adsDebug = {js_ads_debug};
+    const monetagZoneId = {js_zone_id};
+    const monetagFormat = {js_monetag_format};
     let hls = null;
     let refreshAttempted = false;
     const speeds = [0.75, 1, 1.25, 1.5, 2];
@@ -1189,20 +1232,22 @@ def _render_player_html(
 
     if (btnUnlockAd) {{
       btnUnlockAd.onclick = async () => {{
-        if (!window.Adsgram || !adsBlockId) {{
+        const fn = monetagZoneId ? window["show_" + monetagZoneId] : null;
+        if (typeof fn !== "function") {{
           lockedByAd = false;
           adGate.style.display = "none";
           loadStream(currentUrl);
+          statusLine.textContent = "Ad SDK not ready — playing stream.";
           return;
         }}
         btnUnlockAd.disabled = true;
         adGateMsg.textContent = "⏳ Loading ad...";
         try {{
-          const ctrl = window.Adsgram.init({{
-            blockId: String(adsBlockId),
-            debug: Boolean(adsDebug)
-          }});
-          await ctrl.show();
+          if (monetagFormat === "pop") {{
+            await fn("pop");
+          }} else {{
+            await fn();
+          }}
           await fetch("/miniapp/api/unlock-stream", {{
             method: "POST",
             headers: {{ "Content-Type": "application/json" }},
@@ -1212,8 +1257,9 @@ def _render_player_html(
           adGate.style.display = "none";
           loadStream(currentUrl);
         }} catch (err) {{
-          if (err && err.error === true) {{
-            // AdsGram network/no-fill/inactive error: fall back cleanly so playback isn't broken
+          // If Monetag format isn't activated yet or network failed, don't trap playback
+          const msg = String(err && err.message ? err.message : err || "").toLowerCase();
+          if (msg.includes("not active") || msg.includes("failed") || msg.includes("network")) {{
             lockedByAd = false;
             adGate.style.display = "none";
             loadStream(currentUrl);
@@ -1705,7 +1751,7 @@ def _render_browse_html() -> str:
 
 
 class WebAppServer:
-    """Hosts health checks, /miniapp home, browse feed, HLS player, and AdsGram callbacks."""
+    """Hosts health checks, /miniapp home, browse feed, HLS player, and Monetag reward callbacks."""
 
     def __init__(
         self,
@@ -1744,7 +1790,6 @@ class WebAppServer:
         app.router.add_post("/miniapp/api/me", self._handle_api_me)
         app.router.add_post("/miniapp/api/reward-bonus", self._handle_api_reward_bonus)
         app.router.add_post("/miniapp/api/unlock-stream", self._handle_api_unlock_stream)
-        app.router.add_get("/adsgram/reward", self._handle_adsgram_s2s_reward)
 
         runner = web.AppRunner(app)
         await runner.setup()
@@ -1769,8 +1814,9 @@ class WebAppServer:
         )
 
     async def _handle_miniapp_home(self, _request: web.Request) -> web.Response:
+        settings = await self._db.get_settings()
         return web.Response(
-            text=_render_miniapp_home_html(self.bot_username),
+            text=_render_miniapp_home_html(self.bot_username, settings),
             content_type="text/html",
         )
 
@@ -2121,8 +2167,8 @@ class WebAppServer:
             "effective_limit": settings.free_daily_limit + user.bonus_downloads,
             "ads_watched_today": user.ads_watched_today,
             "ads_enabled": settings.ads_enabled,
-            "adsgram_block_id": settings.adsgram_block_id,
-            "adsgram_debug": settings.adsgram_debug,
+            "monetag_zone_id": settings.monetag_zone_id,
+            "monetag_format": settings.monetag_format,
             "bonus_per_ad": settings.bonus_per_ad,
             "max_bonus_ads_per_day": settings.max_bonus_ads_per_day,
         }
@@ -2156,7 +2202,7 @@ class WebAppServer:
             return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
 
         settings = await self._db.get_settings()
-        if not settings.ads_enabled or not settings.adsgram_block_id:
+        if not settings.ads_enabled or not settings.monetag_zone_id:
             return web.json_response(
                 {"ok": False, "error": "Ads are not enabled yet."}, status=400
             )
@@ -2188,15 +2234,4 @@ class WebAppServer:
             return web.json_response({"ok": False, "error": "Invalid token"}, status=404)
 
         await self._db.mark_stream_unlocked(token)
-        return web.json_response({"ok": True})
-
-    async def _handle_adsgram_s2s_reward(self, request: web.Request) -> web.Response:
-        """Optional AdsGram S2S GET callback (`?userid=[userId]`)."""
-        raw_uid = (
-            request.query.get("userid")
-            or request.query.get("telegramId")
-            or ""
-        ).strip()
-        if raw_uid.isdigit():
-            logger.info("Received AdsGram S2S reward ping for user_id=%s", raw_uid)
         return web.json_response({"ok": True})

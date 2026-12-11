@@ -95,20 +95,20 @@ Ye guide step-by-step batati hai ki aap is bot ko **Render** ya **Koyeb** par ka
 
 ---
 
-## Step 4: Mini App & AdsGram Setup (Rewarded Ads)
+## Step 4: Mini App & Monetag Ads Setup
 
 1. **`@BotFather` Web App URL Update Karein**:
    - `@BotFather` → `/myapps` → apna Mini App select karein → **Edit Web App URL**:
      ```
      https://<your-PUBLIC_BASE_URL>/miniapp
      ```
-   - Browser me `https://<your-PUBLIC_BASE_URL>/miniapp` open karke verify karein ki page `200 OK` ke saath khul raha hai (404 nahi aana chahiye).
-2. **`partner.adsgram.ai/platforms` Par Submit Karein**:
-   - **Add Platform** → **Telegram Mini App (TMA)**
-   - **Mini App Link**: `https://t.me/<YourBot>/<YourApp>`
-   - **Web App URL**: `https://<your-PUBLIC_BASE_URL>/miniapp`
-   - **Ad Block Format**: **Rewarded Video** create karein (optional S2S Reward URL: `https://<your-PUBLIC_BASE_URL>/adsgram/reward?userid=[userId]`).
-   - Moderation ke liye submit karein (4–10 hours).
-3. **Block ID Bot Me Add Karein**:
-   - AdsGram se mila numeric `blockId` Telegram me `/admin` → **⚙️ Customize Bot** → **📺 AdsGram Settings** → **🔑 Set Block ID** me paste karein (ya `.env` me `ADSGRAM_BLOCK_ID` set karein).
-   - Moderation approve hone tak testing ke liye **🧪 Debug Mode** ON kar sakte hain; live users ke liye Debug OFF rakhein!
+   - Browser me `https://<your-PUBLIC_BASE_URL>/miniapp` open karke verify karein ki page `200 OK` ke saath khul raha hai (`404` nahi aana chahiye).
+2. **Monetag Dashboard Par Formats Activate Karein**:
+   - Bot ke `/miniapp` aur `/miniapp/player` pages me Monetag SDK tag already `<head>` ke niche included hai:
+     ```html
+     <script src="https://libtl.com/sdk.js" data-zone="12472272" data-sdk="show_12472272"></script>
+     ```
+   - Monetag publisher dashboard me apna Zone (`12472272`) open karke **Rewarded Interstitial**, **Rewarded Popup**, aur/ya **In-App Interstitial** formats **Activate** karein (agar format inactive raha to SDK ad show nahi karega).
+3. **Admin Panel Se Live Control Karein (`/admin`)**:
+   - Telegram me `/admin` → **⚙️ Customize Bot** → **📺 Monetag Ads** open karein.
+   - Wahan se aap **Zone ID** (`MONETAG_ZONE_ID`), **Ad Format** (`Rewarded Interstitial`, `Rewarded Popup`, ya `Hybrid`), aur **Ads ON/OFF** bina redeploy kiye live switch kar sakte hain.
