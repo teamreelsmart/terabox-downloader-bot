@@ -16,6 +16,7 @@ from bot.terabox_api import TeraBoxFile
 class PendingBatch:
     user_id: int
     files: list[TeraBoxFile]
+    terabox_url: str = ""
     created_at: float = field(default_factory=time.monotonic)
 
 

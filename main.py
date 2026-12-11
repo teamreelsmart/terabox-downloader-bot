@@ -132,6 +132,7 @@ async def run_bot() -> None:
         default_premium_max_mb=config.premium_max_file_size_mb,
         default_force_join=config.force_join_channels,
         default_adsgram_block_id=config.adsgram_block_id,
+        default_log_channel_id=config.log_channel_id,
     )
     logger.info("MongoDB connected.")
 
@@ -139,7 +140,11 @@ async def run_bot() -> None:
     await bot_api.start()
 
     webapp = WebAppServer(
-        db=db, host=config.host, port=config.port, bot_token=config.bot_token
+        db=db,
+        host=config.host,
+        port=config.port,
+        bot_token=config.bot_token,
+        xapiverse_api_url=config.xapiverse_api_url,
     )
     await webapp.start()
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 from html import escape
@@ -15,7 +16,12 @@ try:
 except ImportError:  # pragma: no cover
     web = None
 
-from bot.terabox_api import sort_stream_qualities
+from bot.progress import format_bytes
+from bot.terabox_api import (
+    fetch_terabox_files,
+    pick_lowest_quality_stream,
+    sort_stream_qualities,
+)
 
 if TYPE_CHECKING:  # pragma: no cover
     from bot.database import BotSettings, Database, StreamTokenRecord
@@ -206,7 +212,10 @@ def _render_miniapp_home_html() -> str:
         <li>Streamable MP4 up to 2 GB with live progress bar</li>
         <li>Cinema Mini App player with quality switch &amp; ⛶ Full Size mode</li>
       </ul>
-      <button id="btnBackBot" class="btn btn-blue" type="button">🤖 Back to Bot</button>
+      <button id="btnWatchMoreHome" class="btn btn-blue" type="button" onclick="window.location.href='/miniapp/browse'">
+        🎬 Watch More Videos
+      </button>
+      <button id="btnBackBot" class="btn btn-ghost" type="button">🤖 Back to Bot</button>
     </div>
   </div>
 
@@ -337,7 +346,9 @@ def _render_miniapp_home_html() -> str:
 
 
 def _render_player_html(
-    record: StreamTokenRecord, settings: BotSettings
+    record: StreamTokenRecord,
+    settings: BotSettings,
+    bot_username: str = "",
 ) -> str:
     safe_title = escape(record.title)
     safe_quality = escape(record.quality)
@@ -348,6 +359,8 @@ def _render_player_html(
     js_initial_url = json.dumps(record.stream_url)
     js_initial_quality = json.dumps(record.quality)
     js_token = json.dumps(record.token)
+    js_video_id = json.dumps(record.video_id)
+    js_bot_username = json.dumps(bot_username)
 
     needs_ad = bool(
         record.is_limit_stream
@@ -567,7 +580,16 @@ def _render_player_html(
       padding: 16px;
       backdrop-filter: blur(12px);
     }}
-    h1 {{ font-size: 15px; line-height: 1.45; margin: 0 0 10px 0; word-break: break-word; }}
+    h1 {{
+      font-size: 15px;
+      line-height: 1.45;
+      margin: 0 0 10px 0;
+      word-break: break-word;
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }}
     .meta-row {{ display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }}
     .meta-pill {{
       font-size: 12px;
@@ -578,9 +600,10 @@ def _render_player_html(
     }}
     .status-line {{ font-size: 12px; color: #60a5fa; margin: 0 0 8px 0; }}
     .note {{ font-size: 13px; color: var(--muted); line-height: 1.5; margin: 0 0 14px 0; }}
-    .footer-actions {{ display: flex; gap: 10px; }}
+    .footer-actions {{ display: flex; gap: 10px; flex-wrap: wrap; }}
     .action-btn {{
       flex: 1;
+      min-width: 130px;
       padding: 10px 14px;
       border-radius: 12px;
       border: none;
@@ -590,6 +613,8 @@ def _render_player_html(
       color: #fff;
     }}
     .action-full {{ background: linear-gradient(135deg, #2563eb, #4f46e5); }}
+    .action-more {{ background: linear-gradient(135deg, #059669, #10b981); }}
+    .action-dl {{ background: linear-gradient(135deg, #7c3aed, #6366f1); }}
     .action-close {{ background: rgba(255, 255, 255, 0.11); }}
   </style>
 </head>
@@ -645,7 +670,11 @@ def _render_player_html(
       <p id="statusLine" class="status-line">⏳ Ready</p>
       <p class="note">{notice_html}</p>
       <div class="footer-actions">
-        <button id="btnFullCard" class="action-btn action-full" type="button">⛶ Open Full Size</button>
+        <button id="btnWatchMore" class="action-btn action-more" type="button">🎬 Watch More</button>
+        <button id="btnFullCard" class="action-btn action-full" type="button">⛶ Full Size</button>
+      </div>
+      <div class="footer-actions" style="margin-top:10px;">
+        <button id="btnDlInBot" class="action-btn action-dl" type="button" style="display:none;">📥 Download in Bot</button>
         <button id="btnClose" class="action-btn action-close" type="button">⬅️ Back to Bot</button>
       </div>
     </div>
@@ -683,6 +712,8 @@ def _render_player_html(
 
     const streams = {js_streams};
     const streamToken = {js_token};
+    const videoId = {js_video_id};
+    const botUsername = {js_bot_username};
     let currentQuality = {js_initial_quality};
     let currentUrl = {js_initial_url};
     let lockedByAd = {js_needs_ad};
@@ -809,7 +840,15 @@ def _render_player_html(
           lockedByAd = false;
           adGate.style.display = "none";
           loadStream(currentUrl);
-        }} catch (_err) {{
+        }} catch (err) {{
+          if (err && err.error === true) {{
+            // AdsGram network/no-fill/inactive error: fall back cleanly so playback isn't broken
+            lockedByAd = false;
+            adGate.style.display = "none";
+            loadStream(currentUrl);
+            statusLine.textContent = "Ad unavailable right now — playing stream.";
+            return;
+          }}
           btnUnlockAd.disabled = false;
           adGateMsg.style.color = "#f87171";
           adGateMsg.textContent = "❌ Ad poora nahi dekha gaya — unlock karne ke liye dubara try karein.";
@@ -845,6 +884,22 @@ def _render_player_html(
     }};
     btnFull.onclick = toggleFullSize;
     btnFullCard.onclick = toggleFullSize;
+    document.getElementById("btnWatchMore").onclick = () => {{
+      window.location.href = "/miniapp/browse";
+    }};
+    const btnDlInBot = document.getElementById("btnDlInBot");
+    if (videoId && botUsername) {{
+      btnDlInBot.style.display = "block";
+      btnDlInBot.onclick = () => {{
+        const link = `https://t.me/${{botUsername}}?start=vid_${{videoId}}`;
+        if (tg && tg.openTelegramLink) {{
+          tg.openTelegramLink(link);
+          tg.close();
+        }} else {{
+          window.open(link, "_blank");
+        }}
+      }};
+    }}
     document.getElementById("btnClose").onclick = () => {{
       if (tg) tg.close();
       else window.history.back();
@@ -936,8 +991,321 @@ def _render_expired_html() -> str:
 </html>"""
 
 
+def _render_browse_html() -> str:
+    return """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Watch More Videos</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    :root {
+      --bg: #060913;
+      --card: rgba(17, 24, 39, 0.9);
+      --border: rgba(99, 102, 241, 0.24);
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --primary: #3b82f6;
+      --accent: #6366f1;
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    body {
+      margin: 0;
+      padding: 14px;
+      background:
+        radial-gradient(circle at top right, rgba(59, 130, 246, 0.16), transparent 45%),
+        radial-gradient(circle at bottom left, rgba(99, 102, 241, 0.14), transparent 45%),
+        var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      min-height: 100vh;
+      display: flex;
+      justify-content: center;
+    }
+    .wrap {
+      width: 100%;
+      max-width: 720px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 14px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      backdrop-filter: blur(12px);
+    }
+    .brand { font-size: 15px; font-weight: 800; }
+    .top-btn {
+      background: rgba(255, 255, 255, 0.1);
+      color: #fff;
+      border: none;
+      border-radius: 10px;
+      padding: 6px 12px;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .status {
+      font-size: 13px;
+      color: #60a5fa;
+      text-align: center;
+      padding: 6px 0;
+    }
+    .grid {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .vcard {
+      display: flex;
+      gap: 12px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 10px;
+      cursor: pointer;
+      transition: transform 0.12s ease, border-color 0.15s ease;
+      align-items: center;
+    }
+    .vcard:active { transform: scale(0.985); }
+    .thumb-wrap {
+      width: 118px;
+      height: 76px;
+      border-radius: 10px;
+      overflow: hidden;
+      flex-shrink: 0;
+      position: relative;
+      background: linear-gradient(135deg, #1e293b, #312e81);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 24px;
+    }
+    .thumb-wrap img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+    .dur-badge {
+      position: absolute;
+      bottom: 4px;
+      right: 4px;
+      background: rgba(0, 0, 0, 0.78);
+      color: #fff;
+      font-size: 10px;
+      font-weight: 700;
+      padding: 2px 6px;
+      border-radius: 6px;
+    }
+    .vinfo {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .vtitle {
+      font-size: 13px;
+      font-weight: 700;
+      line-height: 1.35;
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+      word-break: break-word;
+    }
+    .vmeta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .vpill {
+      font-size: 11px;
+      color: #cbd5e1;
+      background: rgba(255, 255, 255, 0.08);
+      padding: 3px 8px;
+      border-radius: 6px;
+    }
+    .vpill.q { background: rgba(59, 130, 246, 0.25); color: #93c5fd; font-weight: 700; }
+    .pager {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 0 16px;
+    }
+    .pbtn {
+      flex: 1;
+      background: linear-gradient(135deg, var(--primary), var(--accent));
+      color: #fff;
+      border: none;
+      border-radius: 12px;
+      padding: 10px 14px;
+      font-size: 13px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .pbtn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .pinfo { font-size: 12px; color: var(--muted); font-weight: 700; white-space: nowrap; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="topbar">
+      <div class="brand">🎬 Watch More Videos</div>
+      <button class="top-btn" type="button" onclick="window.location.href='/miniapp'">🏠 Home</button>
+    </div>
+
+    <div id="status" class="status">⏳ Loading latest videos...</div>
+    <div id="list" class="grid"></div>
+
+    <div id="pager" class="pager" style="display:none;">
+      <button id="btnPrev" class="pbtn" type="button">⬅️ Prev</button>
+      <span id="pageInfo" class="pinfo">Page 1 / 1</span>
+      <button id="btnNext" class="pbtn" type="button">Next ➡️</button>
+    </div>
+  </div>
+
+  <script>
+    const tg = window.Telegram && window.Telegram.WebApp;
+    const initData = tg ? (tg.initData || "") : "";
+    if (tg) {
+      tg.ready();
+      tg.expand();
+      try {
+        tg.setHeaderColor("#060913");
+        tg.setBackgroundColor("#060913");
+      } catch (_e) {}
+    }
+
+    const listEl = document.getElementById("list");
+    const statusEl = document.getElementById("status");
+    const pagerEl = document.getElementById("pager");
+    const btnPrev = document.getElementById("btnPrev");
+    const btnNext = document.getElementById("btnNext");
+    const pageInfo = document.getElementById("pageInfo");
+
+    let currentPage = 1;
+    let totalPages = 1;
+    let busy = false;
+
+    function esc(str) {
+      return String(str || "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    async function openVideo(videoId) {
+      if (busy) return;
+      busy = true;
+      statusEl.style.display = "block";
+      statusEl.style.color = "#60a5fa";
+      statusEl.textContent = "⏳ Preparing stream player...";
+      try {
+        const res = await fetch("/miniapp/api/play-saved", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ video_id: videoId, initData })
+        });
+        const data = await res.json();
+        if (res.ok && data.ok && data.player_url) {
+          window.location.href = data.player_url;
+          return;
+        }
+        statusEl.style.color = "#f87171";
+        statusEl.textContent = data.error || "❌ Stream open nahi ho paya.";
+      } catch (_e) {
+        statusEl.style.color = "#f87171";
+        statusEl.textContent = "❌ Network error. Dubara try karein.";
+      } finally {
+        busy = false;
+      }
+    }
+
+    async function loadPage(page) {
+      statusEl.style.display = "block";
+      statusEl.style.color = "#60a5fa";
+      statusEl.textContent = "⏳ Loading videos...";
+      listEl.innerHTML = "";
+      try {
+        const res = await fetch(`/miniapp/api/videos?page=${page}&limit=10`);
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          statusEl.style.color = "#f87171";
+          statusEl.textContent = "Failed to load videos.";
+          return;
+        }
+        currentPage = data.page;
+        totalPages = data.total_pages;
+
+        if (!data.videos.length) {
+          statusEl.textContent = "Abhi koi video saved nahi hai. Bot me TeraBox link bhejein!";
+          pagerEl.style.display = "none";
+          return;
+        }
+
+        statusEl.style.display = "none";
+        data.videos.forEach((v) => {
+          const card = document.createElement("div");
+          card.className = "vcard";
+          card.onclick = () => openVideo(v.id);
+
+          const thumbHtml = v.thumbnail
+            ? `<img src="${esc(v.thumbnail)}" alt="" onerror="this.remove()" />`
+            : "";
+          const durHtml = v.duration ? `<span class="dur-badge">${esc(v.duration)}</span>` : "";
+          const qList = (v.stream_qualities && v.stream_qualities.length)
+            ? v.stream_qualities.join(", ")
+            : v.quality;
+
+          card.innerHTML = `
+            <div class="thumb-wrap">
+              <span>🎬</span>
+              ${thumbHtml}
+              ${durHtml}
+            </div>
+            <div class="vinfo">
+              <div class="vtitle">${esc(v.name)}</div>
+              <div class="vmeta">
+                <span class="vpill q">🎞 ${esc(v.quality || "HD")}</span>
+                <span class="vpill">📦 ${esc(v.size_label)}</span>
+                <span class="vpill">📺 ${esc(qList)}</span>
+              </div>
+            </div>
+          `;
+          listEl.appendChild(card);
+        });
+
+        pagerEl.style.display = totalPages > 1 ? "flex" : "none";
+        pageInfo.textContent = `Page ${currentPage} / ${totalPages} (${data.total})`;
+        btnPrev.disabled = currentPage <= 1;
+        btnNext.disabled = currentPage >= totalPages;
+      } catch (_e) {
+        statusEl.style.color = "#f87171";
+        statusEl.textContent = "Network error loading videos.";
+      }
+    }
+
+    btnPrev.onclick = () => { if (currentPage > 1) loadPage(currentPage - 1); };
+    btnNext.onclick = () => { if (currentPage < totalPages) loadPage(currentPage + 1); };
+
+    loadPage(1);
+  </script>
+</body>
+</html>"""
+
+
 class WebAppServer:
-    """Hosts health checks, /miniapp home, HLS stream player, and AdsGram callbacks."""
+    """Hosts health checks, /miniapp home, browse feed, HLS player, and AdsGram callbacks."""
 
     def __init__(
         self,
@@ -945,11 +1313,13 @@ class WebAppServer:
         host: str,
         port: int,
         bot_token: str = "",
+        xapiverse_api_url: str = "https://xapiverse.com/api/terabox",
     ) -> None:
         self._db = db
         self._host = host
         self._port = port
         self._bot_token = bot_token
+        self._xapiverse_api_url = xapiverse_api_url
         self._runner: object | None = None
         self.bot_connected: bool = False
         self.bot_username: str = ""
@@ -964,7 +1334,10 @@ class WebAppServer:
         app.router.add_get("/health", self._handle_health)
         app.router.add_get("/miniapp", self._handle_miniapp_home)
         app.router.add_get("/miniapp/", self._handle_miniapp_home)
+        app.router.add_get("/miniapp/browse", self._handle_browse)
         app.router.add_get("/miniapp/player", self._handle_player)
+        app.router.add_get("/miniapp/api/videos", self._handle_api_videos)
+        app.router.add_post("/miniapp/api/play-saved", self._handle_api_play_saved)
         app.router.add_post("/miniapp/api/me", self._handle_api_me)
         app.router.add_post("/miniapp/api/reward-bonus", self._handle_api_reward_bonus)
         app.router.add_post("/miniapp/api/unlock-stream", self._handle_api_unlock_stream)
@@ -995,6 +1368,9 @@ class WebAppServer:
     async def _handle_miniapp_home(self, _request: web.Request) -> web.Response:
         return web.Response(text=_render_miniapp_home_html(), content_type="text/html")
 
+    async def _handle_browse(self, _request: web.Request) -> web.Response:
+        return web.Response(text=_render_browse_html(), content_type="text/html")
+
     async def _handle_player(self, request: web.Request) -> web.Response:
         token = request.query.get("token", "").strip()
         if not token:
@@ -1014,7 +1390,145 @@ class WebAppServer:
 
         settings = await self._db.get_settings()
         return web.Response(
-            text=_render_player_html(record, settings), content_type="text/html"
+            text=_render_player_html(record, settings, self.bot_username),
+            content_type="text/html",
+        )
+
+    async def _handle_api_videos(self, request: web.Request) -> web.Response:
+        try:
+            page = max(1, int(request.query.get("page", "1")))
+        except ValueError:
+            page = 1
+        try:
+            limit = max(1, min(20, int(request.query.get("limit", "10"))))
+        except ValueError:
+            limit = 10
+
+        videos, total = await self._db.list_saved_videos(page=page, per_page=limit)
+        total_pages = max(1, (total + limit - 1) // limit)
+        payload = [
+            {
+                "id": v.id,
+                "name": v.name,
+                "size_label": v.size_formatted or format_bytes(v.size),
+                "quality": v.quality,
+                "duration": v.duration,
+                "thumbnail": v.thumbnail,
+                "stream_qualities": [q for q, _ in sort_stream_qualities(v.streams)],
+            }
+            for v in videos
+        ]
+        return web.json_response(
+            {
+                "ok": True,
+                "page": page,
+                "per_page": limit,
+                "total": total,
+                "total_pages": total_pages,
+                "videos": payload,
+            }
+        )
+
+    async def _handle_api_play_saved(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "Invalid JSON"}, status=400)
+
+        video_id = str(body.get("video_id") or "").strip()
+        if not video_id:
+            return web.json_response({"ok": False, "error": "Missing video_id"}, status=400)
+
+        saved = await self._db.get_saved_video(video_id)
+        if saved is None:
+            return web.json_response({"ok": False, "error": "Video not found"}, status=404)
+
+        # Refresh stream links if missing or older than 2 hours
+        now = datetime.now(timezone.utc)
+        needs_refresh = (not saved.streams) or (
+            now - saved.stream_updated_at > timedelta(hours=2)
+        )
+        streams = dict(saved.streams)
+        thumbnail = saved.thumbnail
+        subtitle_url = saved.subtitle_url
+
+        if needs_refresh:
+            active_key = await self._db.get_active_api_key()
+            if active_key is not None:
+                try:
+                    resp = await fetch_terabox_files(
+                        api_url=self._xapiverse_api_url,
+                        api_key=active_key.api_key,
+                        terabox_url=saved.terabox_url,
+                    )
+                    await self._db.record_api_key_usage(
+                        active_key.id, credits_remaining=resp.free_credits_remaining
+                    )
+                    matched = next(
+                        (f for f in resp.files if f.name == saved.name),
+                        resp.files[saved.file_index]
+                        if 0 <= saved.file_index < len(resp.files)
+                        else (resp.files[0] if resp.files else None),
+                    )
+                    if matched and matched.fast_stream_url:
+                        streams = matched.fast_stream_url
+                        thumbnail = matched.thumbnail or thumbnail
+                        subtitle_url = matched.subtitle_url or subtitle_url
+                        await self._db.update_saved_video_streams(
+                            saved.id,
+                            streams=streams,
+                            thumbnail=thumbnail,
+                            subtitle_url=subtitle_url,
+                        )
+                except Exception as exc:
+                    logger.warning("Failed refreshing saved video %s: %s", video_id, exc)
+
+        if not streams:
+            return web.json_response(
+                {"ok": False, "error": "Is video ke liye stream URL available nahi hai."},
+                status=404,
+            )
+
+        tg_user = self._extract_verified_user(body)
+        settings = await self._db.get_settings()
+        user_id = 0
+        limit_reached = False
+        if tg_user and "id" in tg_user:
+            user = await self._db.upsert_user(
+                int(tg_user["id"]),
+                username=tg_user.get("username"),
+                first_name=tg_user.get("first_name"),
+            )
+            user_id = user.user_id
+            effective_limit = settings.free_daily_limit + max(0, user.bonus_downloads)
+            limit_reached = (not user.is_premium) and (user.daily_count >= effective_limit)
+
+        size_label = saved.size_formatted or format_bytes(saved.size)
+        if limit_reached:
+            lowest = pick_lowest_quality_stream(streams)
+            assert lowest is not None
+            q_pick, u_pick = lowest
+            token_streams = {q_pick: u_pick}
+        else:
+            sorted_qs = sort_stream_qualities(streams)
+            q_pick, u_pick = sorted_qs[-1]
+            token_streams = streams
+
+        token = await self._db.create_stream_token(
+            user_id=user_id,
+            title=saved.name,
+            quality=q_pick,
+            stream_url=u_pick,
+            streams=token_streams,
+            subtitle_url=subtitle_url,
+            size_label=size_label,
+            duration=saved.duration,
+            is_limit_stream=limit_reached,
+            thumbnail=thumbnail,
+            video_id=saved.id,
+        )
+        return web.json_response(
+            {"ok": True, "player_url": f"/miniapp/player?token={token}"}
         )
 
     def _extract_verified_user(self, body: dict[str, Any]) -> dict[str, Any] | None:

@@ -315,6 +315,50 @@ async def _build_limit_reached_response(
     return text, buttons
 
 
+async def _archive_video_to_channel(
+    state: AppState,
+    log_channel_id: str,
+    video_id: str,
+    terabox_url: str,
+    tb_file: TeraBoxFile,
+    submitted_by: int,
+) -> None:
+    """Best-effort backup of submitted video link & metadata to a private channel."""
+    if not log_channel_id:
+        return
+    try:
+        target_chat = (
+            int(log_channel_id) if log_channel_id.lstrip("-").isdigit() else log_channel_id
+        )
+        size_str = tb_file.size_formatted or format_bytes(tb_file.size)
+        qualities = ", ".join(_sorted_stream_qualities(tb_file.fast_stream_url)) or "N/A"
+        caption = (
+            f"🗂 <b>Saved Video #<code>{escape(video_id)}</code></b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"🎬 <b>Name:</b> <code>{escape(tb_file.name)}</code>\n"
+            f"📦 <b>Size:</b> {escape(size_str)} | 🎞 <b>Quality:</b> {escape(tb_file.quality or 'HD')}\n"
+            f"📺 <b>Streams:</b> {escape(qualities)} | ⏱ {escape(tb_file.duration or 'N/A')}\n"
+            f"👤 <b>User ID:</b> <code>{submitted_by}</code>\n"
+            f"🔗 <b>Link:</b> {escape(terabox_url)}"
+        )
+        thumb_jpg: bytes | None = None
+        if tb_file.thumbnail:
+            raw_thumb = await fetch_bytes(tb_file.thumbnail)
+            if raw_thumb:
+                thumb_jpg = await convert_image_to_jpeg_bytes(raw_thumb)
+        if thumb_jpg:
+            await state.bot_api.send_photo(
+                chat_id=target_chat,
+                photo_bytes=thumb_jpg,
+                filename="archive.jpg",
+                caption=caption,
+            )
+        else:
+            await state.bot_api.send_message(chat_id=target_chat, text=caption)
+    except Exception as exc:
+        logger.warning("Archive channel backup failed (%s): %s", log_channel_id, exc)
+
+
 async def _send_file_preview(
     state: AppState,
     chat_id: int,
@@ -324,6 +368,7 @@ async def _send_file_preview(
     idx: int,
     tb_file: TeraBoxFile,
     *,
+    terabox_url: str = "",
     replace_message_id: int | None = None,
     show_back_to_folder: bool = False,
 ) -> None:
@@ -381,6 +426,9 @@ async def _send_file_preview(
         )
 
     base_url = state.config.public_base_url
+    video_id = (
+        state.db.make_video_id(terabox_url, tb_file.name) if terabox_url else ""
+    )
     if base_url.startswith("https://") and tb_file.fast_stream_url:
         if limit_reached:
             lowest = pick_lowest_quality_stream(tb_file.fast_stream_url)
@@ -397,6 +445,7 @@ async def _send_file_preview(
                     duration=tb_file.duration,
                     is_limit_stream=True,
                     thumbnail=tb_file.thumbnail,
+                    video_id=video_id,
                 )
                 stream_btn_key = (
                     "btn_watch_ad_low_miniapp"
@@ -424,6 +473,7 @@ async def _send_file_preview(
                 duration=tb_file.duration,
                 is_limit_stream=False,
                 thumbnail=tb_file.thumbnail,
+                video_id=video_id,
             )
             action_row.append(
                 btn_webapp(
@@ -740,9 +790,10 @@ def register_user_handlers(client: Any, state: AppState) -> None:
             )
             raise events.StopPropagation
 
-    @client.on(events.NewMessage(pattern=r"^/start(?:@\w+)?(?:\s|$)"))
+    @client.on(events.NewMessage(pattern=r"^/start(?:@\w+)?(?:\s+(.*))?$"))
     async def cmd_start(event: Any) -> None:
         logger.info("Command /start from sender_id=%s", event.sender_id)
+        start_arg = (event.pattern_match.group(1) or "").strip()
         sender = await event.get_sender()
         user = await state.db.upsert_user(
             event.sender_id,
@@ -772,6 +823,66 @@ def register_user_handlers(client: Any, state: AppState) -> None:
                 event.chat_id, text, buttons=buttons, reply_to_message_id=event.id
             )
             return
+
+        if start_arg.startswith("vid_"):
+            video_id = start_arg[4:].strip()
+            saved = await state.db.get_saved_video(video_id)
+            if saved is not None:
+                active_key = await state.db.get_active_api_key()
+                if active_key is not None:
+                    status_msg_id = await state.bot_api.send_message(
+                        event.chat_id,
+                        t(
+                            lang,
+                            "fetching_link",
+                            title=small_caps(t(lang, "fetching_title")),
+                        ),
+                        reply_to_message_id=event.id,
+                    )
+                    try:
+                        tb_resp = await fetch_terabox_files(
+                            api_url=state.config.xapiverse_api_url,
+                            api_key=active_key.api_key,
+                            terabox_url=saved.terabox_url,
+                        )
+                        await state.db.record_api_key_usage(
+                            active_key.id,
+                            credits_remaining=tb_resp.free_credits_remaining,
+                        )
+                        if tb_resp.files:
+                            matched_idx = next(
+                                (
+                                    i
+                                    for i, f in enumerate(tb_resp.files)
+                                    if f.name == saved.name
+                                ),
+                                saved.file_index
+                                if 0 <= saved.file_index < len(tb_resp.files)
+                                else 0,
+                            )
+                            state.prune_batches()
+                            tok = uuid4().hex[:10]
+                            state.pending_batches[tok] = PendingBatch(
+                                user_id=event.sender_id,
+                                files=tb_resp.files,
+                                terabox_url=saved.terabox_url,
+                            )
+                            await _send_file_preview(
+                                state,
+                                event.chat_id,
+                                user,
+                                settings,
+                                tok,
+                                matched_idx,
+                                tb_resp.files[matched_idx],
+                                terabox_url=saved.terabox_url,
+                                replace_message_id=status_msg_id,
+                            )
+                            return
+                    except Exception as exc:
+                        logger.warning("Deep-link refresh failed for %s: %s", video_id, exc)
+                        if status_msg_id:
+                            await state.bot_api.delete_message(event.chat_id, status_msg_id)
 
         text, buttons = _build_home_view(settings, user, state.config.public_base_url)
         await state.bot_api.send_message(
@@ -1137,6 +1248,7 @@ def register_user_handlers(client: Any, state: AppState) -> None:
                 token,
                 idx,
                 batch.files[idx],
+                terabox_url=batch.terabox_url,
                 replace_message_id=event.message_id,
                 show_back_to_folder=len(batch.files) > 1,
             )
@@ -1351,8 +1463,38 @@ def register_user_handlers(client: Any, state: AppState) -> None:
 
         state.prune_batches()
         token = uuid4().hex[:10]
-        batch = PendingBatch(user_id=event.sender_id, files=tb_resp.files)
+        batch = PendingBatch(
+            user_id=event.sender_id, files=tb_resp.files, terabox_url=tb_url
+        )
         state.pending_batches[token] = batch
+
+        # Save all video items to MongoDB catalog (for Watch More) + optional private channel archive
+        for f_idx, f_item in enumerate(tb_resp.files):
+            if f_item.file_type == "video" or is_video_file(Path(f_item.name), f_item.file_type):
+                saved_rec = await state.db.save_video_entry(
+                    terabox_url=tb_url,
+                    file_index=f_idx,
+                    name=f_item.name,
+                    size=f_item.size,
+                    size_formatted=f_item.size_formatted,
+                    quality=f_item.quality or "HD",
+                    duration=f_item.duration,
+                    thumbnail=f_item.thumbnail,
+                    streams=f_item.fast_stream_url,
+                    subtitle_url=f_item.subtitle_url,
+                    submitted_by=event.sender_id,
+                )
+                if settings.log_channel_id:
+                    asyncio.create_task(
+                        _archive_video_to_channel(
+                            state,
+                            settings.log_channel_id,
+                            saved_rec.id,
+                            tb_url,
+                            f_item,
+                            event.sender_id,
+                        )
+                    )
 
         # Show rich file preview first (never auto-download immediately)
         if len(tb_resp.files) == 1:
@@ -1364,6 +1506,7 @@ def register_user_handlers(client: Any, state: AppState) -> None:
                 token,
                 0,
                 tb_resp.files[0],
+                terabox_url=tb_url,
                 replace_message_id=status_msg_id,
                 show_back_to_folder=False,
             )

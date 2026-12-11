@@ -24,7 +24,7 @@ from bot.terabox_api import (
     pick_lowest_quality_stream,
     sort_stream_qualities,
 )
-from bot.webapp import verify_telegram_init_data
+from bot.webapp import _render_browse_html, verify_telegram_init_data
 
 SAMPLE_RESPONSE = {
     "status": "success",
@@ -153,6 +153,7 @@ class TestCoreLogic(unittest.TestCase):
             "ADMIN_IDS": "111, 222",
             "PUBLIC_BASE_URL": "https://mybot.onrender.com/",
             "PORT": "8080",
+            "LOG_CHANNEL_ID": "-1001234567890",
         }
         with patch.dict(os.environ, env, clear=True):
             cfg = load_config()
@@ -160,6 +161,7 @@ class TestCoreLogic(unittest.TestCase):
         self.assertEqual(cfg.admin_ids, frozenset({111, 222}))
         self.assertEqual(cfg.public_base_url, "https://mybot.onrender.com")
         self.assertEqual(cfg.port, 8080)
+        self.assertEqual(cfg.log_channel_id, "-1001234567890")
 
     def test_i18n_and_quality_sorting(self) -> None:
         self.assertEqual(normalize_lang("en"), "en")
@@ -192,6 +194,12 @@ class TestCoreLogic(unittest.TestCase):
 
         self.assertIsNone(verify_telegram_init_data(init_data + "tamper", bot_token))
         self.assertIsNone(verify_telegram_init_data(init_data, "wrong:token"))
+
+    def test_browse_html_renders(self) -> None:
+        html = _render_browse_html()
+        self.assertIn("/miniapp/api/videos", html)
+        self.assertIn("/miniapp/api/play-saved", html)
+        self.assertIn("Watch More Videos", html)
 
 
 if __name__ == "__main__":

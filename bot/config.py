@@ -53,6 +53,7 @@ class Config:
     download_dir: Path
     session_path: Path
     adsgram_block_id: str = ""
+    log_channel_id: str = ""
 
 
 def load_config(env_file: str | Path | None = None) -> Config:
@@ -111,4 +112,5 @@ def load_config(env_file: str | Path | None = None) -> Config:
         download_dir=download_dir,
         session_path=session_path,
         adsgram_block_id=os.getenv("ADSGRAM_BLOCK_ID", "").strip(),
+        log_channel_id=os.getenv("LOG_CHANNEL_ID", "").strip(),
     )

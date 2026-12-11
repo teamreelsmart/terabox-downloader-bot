@@ -173,6 +173,7 @@ def _render_settings_view(
         f"📏 <b>Free Limit:</b> {settings.free_daily_limit}/day | "
         f"Free Max: {settings.free_max_file_size_mb} MB | Prem Max: {settings.premium_max_file_size_mb} MB\n"
         f"📺 <b>AdsGram Ads:</b> {escape(ads_str)}\n"
+        f"🗂 <b>Archive Channel:</b> <code>{escape(settings.log_channel_id or 'Not Set')}</code>\n"
         f"⏳ <b>Chat Auto-Delete:</b> {auto_del_str}\n"
         f"📢 <b>Force Join:</b> <code>{escape(fj_str)}</code>\n"
         f"🆘 <b>Support URL:</b> {escape(settings.support_url or 'Not Set')}\n"
@@ -194,18 +195,21 @@ def _render_settings_view(
             btn_cb("📺 AdsGram Settings", "adm:set_ads", style="primary"),
         ],
         [
+            btn_cb("🗂 Archive Channel", "adm:set_log_channel"),
             btn_cb("📢 Force Join Channels", "adm:set_fj"),
-            btn_cb("👋 Welcome Message", "adm:set_welcome"),
         ],
         [
+            btn_cb("👋 Welcome Message", "adm:set_welcome"),
             btn_cb("🆘 Support Link", "adm:set_support"),
+        ],
+        [
             btn_cb(
                 f"🛠 Maintenance: {'ON' if settings.maintenance_mode else 'OFF'}",
                 "adm:toggle_maint",
                 style="danger" if settings.maintenance_mode else "success",
             ),
+            btn_cb("⬅️ Back", "adm:home"),
         ],
-        [btn_cb("⬅️ Back", "adm:home")],
     ]
     return text, buttons
 
@@ -792,6 +796,18 @@ def register_admin_handlers(client: Any, state: AppState) -> None:
             )
             raise events.StopPropagation
 
+        if mode == "awaiting_log_channel":
+            val = "" if text.lower() in ("none", "off", "clear") else text.strip()
+            settings = await state.db.update_settings(log_channel_id=val)
+            s_text, s_buttons = _render_settings_view(settings)
+            await state.bot_api.edit_or_send(
+                event.chat_id,
+                f"✅ Archive channel updated!\n\n{s_text}",
+                message_id=prompt.menu_msg_id,
+                buttons=s_buttons,
+            )
+            raise events.StopPropagation
+
     @client.on(events.CallbackQuery(pattern=rb"^adm:"))
     async def handle_admin_callbacks(event: Any) -> None:
         if not _is_admin(state, event.sender_id):
@@ -827,6 +843,7 @@ def register_admin_handlers(client: Any, state: AppState) -> None:
                 f"🚫 <b>Banned Users:</b> {stats.banned_users}\n"
                 f"🧾 <b>Pending Payments:</b> {stats.pending_payments}\n"
                 f"📥 <b>Total Downloads:</b> {stats.total_downloads}\n"
+                f"🎬 <b>Saved Videos (Watch More):</b> {stats.total_saved_videos}\n"
                 f"💾 <b>Total Bandwidth:</b> {format_bytes(stats.total_bytes)}\n"
                 f"🔑 <b>Saved API Keys:</b> {stats.total_api_keys}\n"
                 f"📡 <b>Active Key:</b> {active_info}"
@@ -890,6 +907,21 @@ def register_admin_handlers(client: Any, state: AppState) -> None:
             text, buttons = _render_ads_view(settings, state.config.public_base_url)
             await state.bot_api.edit_or_send(
                 chat_id, text, message_id=msg_id, buttons=buttons
+            )
+            await event.answer()
+            return
+
+        if data == "adm:set_log_channel":
+            state.admin_prompts[event.sender_id] = AdminPrompt(
+                "awaiting_log_channel", msg_id
+            )
+            await state.bot_api.edit_or_send(
+                chat_id,
+                "🗂 <b>Private Archive Channel</b>\n\n"
+                "Apne private channel ki numeric ID bhejein (e.g. <code>-1001234567890</code>).\n"
+                "<i>Bot ko us channel me Admin zaroor banayein. Clear karne ke liye</i> <code>clear</code> <i>bhejein.</i>",
+                message_id=msg_id,
+                buttons=[[btn_cb("❌ Cancel", "adm:settings", style="danger")]],
             )
             await event.answer()
             return

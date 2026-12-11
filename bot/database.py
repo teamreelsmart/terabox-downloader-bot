@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import hashlib
 from typing import Any
 from uuid import uuid4
 
@@ -64,6 +65,7 @@ class BotSettings:
     adsgram_debug: bool = False
     bonus_per_ad: int = 1
     max_bonus_ads_per_day: int = 5
+    log_channel_id: str = ""
 
     @property
     def free_max_file_size_bytes(self) -> int:
@@ -118,6 +120,25 @@ class StreamTokenRecord:
     thumbnail: str | None
     expires_at: datetime
     ad_unlocked: bool = False
+    video_id: str = ""
+
+
+@dataclass
+class SavedVideoRecord:
+    id: str
+    terabox_url: str
+    file_index: int
+    name: str
+    size: int
+    size_formatted: str
+    quality: str
+    duration: str | None
+    thumbnail: str | None
+    streams: dict[str, str]
+    subtitle_url: str | None
+    submitted_by: int
+    stream_updated_at: datetime
+    created_at: datetime
 
 
 @dataclass
@@ -147,6 +168,7 @@ class BotStats:
     active_key_label: str | None
     active_key_monthly_requests: int
     active_key_credits: str | None
+    total_saved_videos: int = 0
 
 
 class Database:
@@ -166,6 +188,7 @@ class Database:
         default_premium_max_mb: int = 2000,
         default_force_join: tuple[str, ...] = (),
         default_adsgram_block_id: str = "",
+        default_log_channel_id: str = "",
     ) -> None:
         self._client = AsyncMongoClient(self._uri)
         self._db = self._client[self._db_name]
@@ -173,6 +196,7 @@ class Database:
         await self._db.api_keys.create_index("api_key", unique=True)
         await self._db.stream_tokens.create_index("expires_at", expireAfterSeconds=0)
         await self._db.payment_requests.create_index([("user_id", 1), ("status", 1)])
+        await self._db.saved_videos.create_index([("created_at", -1)])
 
         await self._db.settings.update_one(
             {"_id": "bot_config"},
@@ -196,6 +220,7 @@ class Database:
                     "adsgram_debug": False,
                     "bonus_per_ad": 1,
                     "max_bonus_ads_per_day": 5,
+                    "log_channel_id": default_log_channel_id,
                 }
             },
             upsert=True,
@@ -238,6 +263,7 @@ class Database:
             adsgram_debug=bool(doc.get("adsgram_debug", False)),
             bonus_per_ad=max(1, int(doc.get("bonus_per_ad") or 1)),
             max_bonus_ads_per_day=max(1, int(doc.get("max_bonus_ads_per_day") or 5)),
+            log_channel_id=str(doc.get("log_channel_id") or ""),
         )
 
     async def update_settings(self, **fields: Any) -> BotSettings:
@@ -561,6 +587,7 @@ class Database:
         duration: str | None = None,
         is_limit_stream: bool = True,
         thumbnail: str | None = None,
+        video_id: str = "",
         ttl_hours: int = 6,
     ) -> str:
         token = uuid4().hex[:16]
@@ -579,6 +606,7 @@ class Database:
                 "is_limit_stream": is_limit_stream,
                 "thumbnail": thumbnail,
                 "ad_unlocked": False,
+                "video_id": video_id,
                 "expires_at": _utc_now() + timedelta(hours=ttl_hours),
             }
         )
@@ -613,6 +641,7 @@ class Database:
             thumbnail=doc.get("thumbnail"),
             expires_at=expires_at,
             ad_unlocked=bool(doc.get("ad_unlocked", False)),
+            video_id=str(doc.get("video_id") or ""),
         )
 
     async def mark_stream_unlocked(self, token: str) -> bool:
@@ -703,6 +732,123 @@ class Database:
         )
 
     # ------------------------------------------------------------------
+    # Saved Videos Catalog (Watch More Feed — Latest First)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def make_video_id(terabox_url: str, name: str) -> str:
+        raw = f"{terabox_url.strip()}::{name.strip()}".encode("utf-8")
+        return hashlib.sha1(raw).hexdigest()[:12]
+
+    def _doc_to_saved_video(self, doc: dict[str, Any]) -> SavedVideoRecord:
+        raw_streams = doc.get("streams")
+        streams = (
+            {str(k): str(v) for k, v in raw_streams.items() if isinstance(v, str)}
+            if isinstance(raw_streams, dict)
+            else {}
+        )
+        return SavedVideoRecord(
+            id=str(doc["_id"]),
+            terabox_url=str(doc["terabox_url"]),
+            file_index=int(doc.get("file_index", 0)),
+            name=str(doc["name"]),
+            size=int(doc.get("size", 0)),
+            size_formatted=str(doc.get("size_formatted") or ""),
+            quality=str(doc.get("quality") or "HD"),
+            duration=doc.get("duration"),
+            thumbnail=doc.get("thumbnail"),
+            streams=streams,
+            subtitle_url=doc.get("subtitle_url"),
+            submitted_by=int(doc.get("submitted_by", 0)),
+            stream_updated_at=_ensure_utc(doc.get("stream_updated_at")) or _utc_now(),
+            created_at=_ensure_utc(doc.get("created_at")) or _utc_now(),
+        )
+
+    async def save_video_entry(
+        self,
+        *,
+        terabox_url: str,
+        file_index: int,
+        name: str,
+        size: int,
+        size_formatted: str,
+        quality: str,
+        duration: str | None,
+        thumbnail: str | None,
+        streams: dict[str, str],
+        subtitle_url: str | None,
+        submitted_by: int,
+    ) -> SavedVideoRecord:
+        video_id = self.make_video_id(terabox_url, name)
+        now = _utc_now()
+        doc = await self.db.saved_videos.find_one_and_update(
+            {"_id": video_id},
+            {
+                "$set": {
+                    "terabox_url": terabox_url,
+                    "file_index": file_index,
+                    "name": name,
+                    "size": int(size),
+                    "size_formatted": size_formatted,
+                    "quality": quality or "HD",
+                    "duration": duration,
+                    "thumbnail": thumbnail,
+                    "streams": streams,
+                    "subtitle_url": subtitle_url,
+                    "submitted_by": submitted_by,
+                    "stream_updated_at": now,
+                    "created_at": now,
+                }
+            },
+            upsert=True,
+            return_document=ReturnDocument.AFTER,
+        )
+        return self._doc_to_saved_video(doc)
+
+    async def list_saved_videos(
+        self, page: int = 1, per_page: int = 10
+    ) -> tuple[list[SavedVideoRecord], int]:
+        page = max(1, page)
+        per_page = max(1, min(50, per_page))
+        total = await self.db.saved_videos.count_documents({})
+        skip = (page - 1) * per_page
+        cursor = (
+            self.db.saved_videos.find()
+            .sort([("created_at", -1)])
+            .skip(skip)
+            .limit(per_page)
+        )
+        docs = await cursor.to_list(length=per_page)
+        return [self._doc_to_saved_video(d) for d in docs], total
+
+    async def get_saved_video(self, video_id: str) -> SavedVideoRecord | None:
+        doc = await self.db.saved_videos.find_one({"_id": video_id})
+        return self._doc_to_saved_video(doc) if doc else None
+
+    async def update_saved_video_streams(
+        self,
+        video_id: str,
+        *,
+        streams: dict[str, str],
+        thumbnail: str | None,
+        subtitle_url: str | None,
+    ) -> SavedVideoRecord | None:
+        now = _utc_now()
+        doc = await self.db.saved_videos.find_one_and_update(
+            {"_id": video_id},
+            {
+                "$set": {
+                    "streams": streams,
+                    "thumbnail": thumbnail,
+                    "subtitle_url": subtitle_url,
+                    "stream_updated_at": now,
+                }
+            },
+            return_document=ReturnDocument.AFTER,
+        )
+        return self._doc_to_saved_video(doc) if doc else None
+
+    # ------------------------------------------------------------------
     # Aggregated Statistics
     # ------------------------------------------------------------------
 
@@ -734,6 +880,7 @@ class Database:
         total_bytes = int(agg_list[0]["total_bytes"]) if agg_list else 0
 
         total_api_keys = await self.db.api_keys.count_documents({})
+        total_saved_videos = await self.db.saved_videos.count_documents({})
         active_key = await self.get_active_api_key()
 
         return BotStats(
@@ -752,4 +899,5 @@ class Database:
             active_key_credits=(
                 active_key.last_credits_remaining if active_key else None
             ),
+            total_saved_videos=total_saved_videos,
         )
