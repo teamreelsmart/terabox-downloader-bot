@@ -16,9 +16,11 @@ try:
 except ImportError:  # pragma: no cover
     web = None
 
+from bot.downloader import fetch_bytes
+from bot.media import convert_image_to_jpeg_bytes
 from bot.progress import format_bytes
 from bot.terabox_api import (
-    fetch_terabox_files,
+    fetch_terabox_with_rotation,
     pick_lowest_quality_stream,
     sort_stream_qualities,
 )
@@ -720,6 +722,7 @@ def _render_player_html(
     const adsBlockId = {js_block_id};
     const adsDebug = {js_ads_debug};
     let hls = null;
+    let refreshAttempted = false;
     const speeds = [0.75, 1, 1.25, 1.5, 2];
     let speedIdx = 1;
 
@@ -919,7 +922,36 @@ def _render_player_html(
       if (!isFinite(video.duration) || video.duration <= 0) return;
       video.currentTime = (Number(seekBar.value) / 100) * video.duration;
     }});
-    video.addEventListener("error", () => {{
+    async function tryAutoRefreshStream() {{
+      if (refreshAttempted || !videoId) return false;
+      refreshAttempted = true;
+      statusLine.style.display = "block";
+      statusLine.style.color = "#60a5fa";
+      statusLine.textContent = "🔄 Stream expired — refreshing fresh link...";
+      try {{
+        const pos = video.currentTime || 0;
+        const res = await fetch("/miniapp/api/refresh-stream", {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json" }},
+          body: JSON.stringify({{ token: streamToken, initData }})
+        }});
+        const data = await res.json();
+        if (res.ok && data.ok && data.stream_url) {{
+          streams.length = 0;
+          (data.streams || []).forEach((pair) => streams.push(pair));
+          currentQuality = data.quality;
+          activeQMeta.textContent = `🎞 ${{currentQuality}}`;
+          renderQualityPills();
+          loadStream(data.stream_url, pos);
+          return true;
+        }}
+      }} catch (_e) {{}}
+      return false;
+    }}
+
+    video.addEventListener("error", async () => {{
+      const refreshed = await tryAutoRefreshStream();
+      if (refreshed) return;
       statusLine.style.display = "block";
       statusLine.style.color = "#f87171";
       statusLine.textContent = "❌ Stream load nahi ho paya. Bot me naya link bhejkar try karein.";
@@ -1336,8 +1368,10 @@ class WebAppServer:
         app.router.add_get("/miniapp/", self._handle_miniapp_home)
         app.router.add_get("/miniapp/browse", self._handle_browse)
         app.router.add_get("/miniapp/player", self._handle_player)
+        app.router.add_get("/miniapp/thumb/{video_id}", self._handle_thumb)
         app.router.add_get("/miniapp/api/videos", self._handle_api_videos)
         app.router.add_post("/miniapp/api/play-saved", self._handle_api_play_saved)
+        app.router.add_post("/miniapp/api/refresh-stream", self._handle_api_refresh_stream)
         app.router.add_post("/miniapp/api/me", self._handle_api_me)
         app.router.add_post("/miniapp/api/reward-bonus", self._handle_api_reward_bonus)
         app.router.add_post("/miniapp/api/unlock-stream", self._handle_api_unlock_stream)
@@ -1394,6 +1428,19 @@ class WebAppServer:
             content_type="text/html",
         )
 
+    async def _handle_thumb(self, request: web.Request) -> web.Response:
+        video_id = request.match_info.get("video_id", "").strip()
+        if not video_id:
+            return web.Response(status=404)
+        thumb_bytes = await self._db.get_saved_video_thumb(video_id)
+        if not thumb_bytes:
+            return web.Response(status=404)
+        return web.Response(
+            body=thumb_bytes,
+            content_type="image/jpeg",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
+
     async def _handle_api_videos(self, request: web.Request) -> web.Response:
         try:
             page = max(1, int(request.query.get("page", "1")))
@@ -1413,7 +1460,7 @@ class WebAppServer:
                 "size_label": v.size_formatted or format_bytes(v.size),
                 "quality": v.quality,
                 "duration": v.duration,
-                "thumbnail": v.thumbnail,
+                "thumbnail": f"/miniapp/thumb/{v.id}" if v.has_thumb else v.thumbnail,
                 "stream_qualities": [q for q, _ in sort_stream_qualities(v.streams)],
             }
             for v in videos
@@ -1429,6 +1476,46 @@ class WebAppServer:
             }
         )
 
+    async def _refresh_saved_streams(
+        self, saved: Any, settings: BotSettings
+    ) -> tuple[dict[str, str], str | None, str | None]:
+        """Fetch fresh stream links + thumbnail via xAPIverse API (with key rotation)."""
+        streams = dict(saved.streams)
+        thumbnail = saved.thumbnail
+        subtitle_url = saved.subtitle_url
+        try:
+            resp = await fetch_terabox_with_rotation(
+                self._db,
+                self._xapiverse_api_url,
+                saved.terabox_url,
+                auto_rotate=settings.auto_rotate_keys,
+            )
+            matched = next(
+                (f for f in resp.files if f.name == saved.name),
+                resp.files[saved.file_index]
+                if 0 <= saved.file_index < len(resp.files)
+                else (resp.files[0] if resp.files else None),
+            )
+            if matched and matched.fast_stream_url:
+                streams = matched.fast_stream_url
+                thumbnail = matched.thumbnail or thumbnail
+                subtitle_url = matched.subtitle_url or subtitle_url
+                thumb_jpg: bytes | None = None
+                if not saved.has_thumb and matched.thumbnail:
+                    raw = await fetch_bytes(matched.thumbnail)
+                    if raw:
+                        thumb_jpg = await convert_image_to_jpeg_bytes(raw)
+                await self._db.update_saved_video_streams(
+                    saved.id,
+                    streams=streams,
+                    thumbnail=thumbnail,
+                    subtitle_url=subtitle_url,
+                    thumb_bytes=thumb_jpg,
+                )
+        except Exception as exc:
+            logger.warning("Failed refreshing saved video %s: %s", saved.id, exc)
+        return streams, thumbnail, subtitle_url
+
     async def _handle_api_play_saved(self, request: web.Request) -> web.Response:
         try:
             body = await request.json()
@@ -1443,45 +1530,23 @@ class WebAppServer:
         if saved is None:
             return web.json_response({"ok": False, "error": "Video not found"}, status=404)
 
-        # Refresh stream links if missing or older than 2 hours
+        settings = await self._db.get_settings()
         now = datetime.now(timezone.utc)
-        needs_refresh = (not saved.streams) or (
-            now - saved.stream_updated_at > timedelta(hours=2)
+        cache_mins = max(0, settings.stream_cache_minutes)
+        needs_refresh = (
+            (not saved.streams)
+            or (cache_mins == 0)
+            or ((now - saved.stream_updated_at) > timedelta(minutes=cache_mins))
         )
-        streams = dict(saved.streams)
-        thumbnail = saved.thumbnail
-        subtitle_url = saved.subtitle_url
 
         if needs_refresh:
-            active_key = await self._db.get_active_api_key()
-            if active_key is not None:
-                try:
-                    resp = await fetch_terabox_files(
-                        api_url=self._xapiverse_api_url,
-                        api_key=active_key.api_key,
-                        terabox_url=saved.terabox_url,
-                    )
-                    await self._db.record_api_key_usage(
-                        active_key.id, credits_remaining=resp.free_credits_remaining
-                    )
-                    matched = next(
-                        (f for f in resp.files if f.name == saved.name),
-                        resp.files[saved.file_index]
-                        if 0 <= saved.file_index < len(resp.files)
-                        else (resp.files[0] if resp.files else None),
-                    )
-                    if matched and matched.fast_stream_url:
-                        streams = matched.fast_stream_url
-                        thumbnail = matched.thumbnail or thumbnail
-                        subtitle_url = matched.subtitle_url or subtitle_url
-                        await self._db.update_saved_video_streams(
-                            saved.id,
-                            streams=streams,
-                            thumbnail=thumbnail,
-                            subtitle_url=subtitle_url,
-                        )
-                except Exception as exc:
-                    logger.warning("Failed refreshing saved video %s: %s", video_id, exc)
+            streams, thumbnail, subtitle_url = await self._refresh_saved_streams(
+                saved, settings
+            )
+        else:
+            streams = dict(saved.streams)
+            thumbnail = saved.thumbnail
+            subtitle_url = saved.subtitle_url
 
         if not streams:
             return web.json_response(
@@ -1490,7 +1555,6 @@ class WebAppServer:
             )
 
         tg_user = self._extract_verified_user(body)
-        settings = await self._db.get_settings()
         user_id = 0
         limit_reached = False
         if tg_user and "id" in tg_user:
@@ -1529,6 +1593,60 @@ class WebAppServer:
         )
         return web.json_response(
             {"ok": True, "player_url": f"/miniapp/player?token={token}"}
+        )
+
+    async def _handle_api_refresh_stream(self, request: web.Request) -> web.Response:
+        """Auto-refresh expired stream URLs when playback fails mid-session."""
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "Invalid JSON"}, status=400)
+
+        token = str(body.get("token") or "").strip()
+        record = await self._db.get_stream_token(token)
+        if record is None or not record.video_id:
+            return web.json_response({"ok": False, "error": "Not refreshable"}, status=404)
+
+        saved = await self._db.get_saved_video(record.video_id)
+        if saved is None:
+            return web.json_response({"ok": False, "error": "Video not found"}, status=404)
+
+        settings = await self._db.get_settings()
+        streams, thumbnail, subtitle_url = await self._refresh_saved_streams(
+            saved, settings
+        )
+        if not streams:
+            return web.json_response({"ok": False, "error": "No stream available"}, status=404)
+
+        if record.is_limit_stream:
+            lowest = pick_lowest_quality_stream(streams)
+            assert lowest is not None
+            q_pick, u_pick = lowest
+            token_streams = {q_pick: u_pick}
+        else:
+            sorted_qs = sort_stream_qualities(streams)
+            q_pick, u_pick = (
+                (record.quality, streams[record.quality])
+                if record.quality in streams
+                else sorted_qs[-1]
+            )
+            token_streams = streams
+
+        await self._db.update_stream_token_urls(
+            token,
+            quality=q_pick,
+            stream_url=u_pick,
+            streams=token_streams,
+            subtitle_url=subtitle_url,
+            thumbnail=thumbnail,
+        )
+        return web.json_response(
+            {
+                "ok": True,
+                "quality": q_pick,
+                "stream_url": u_pick,
+                "streams": sort_stream_qualities(token_streams),
+            }
         )
 
     def _extract_verified_user(self, body: dict[str, Any]) -> dict[str, Any] | None:

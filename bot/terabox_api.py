@@ -3,8 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:  # pragma: no cover
+    from bot.database import Database
+
+logger = logging.getLogger(__name__)
 
 try:
     import aiohttp
@@ -186,3 +192,70 @@ async def fetch_terabox_files(
                 raise TeraBoxApiError(f"HTTP {resp.status}: {msg}")
 
     return parse_terabox_response(data)
+
+
+def _looks_like_quota_exhausted(msg: str) -> bool:
+    low = msg.lower()
+    return any(
+        kw in low
+        for kw in ("402", "429", "credit", "quota", "limit", "exhausted", "insufficient")
+    )
+
+
+async def fetch_terabox_with_rotation(
+    db: Database,
+    api_url: str,
+    terabox_url: str,
+    *,
+    auto_rotate: bool = True,
+) -> TeraBoxResponse:
+    """Call xAPIverse API using the active key, auto-rotating if credits exhaust."""
+    active_key = await db.get_active_api_key()
+    if active_key is None:
+        raise TeraBoxApiError("No active API key configured.")
+
+    try:
+        resp = await fetch_terabox_files(
+            api_url=api_url,
+            api_key=active_key.api_key,
+            terabox_url=terabox_url,
+        )
+        await db.record_api_key_usage(
+            active_key.id, credits_remaining=resp.free_credits_remaining
+        )
+        if (
+            auto_rotate
+            and resp.free_credits_remaining
+            and resp.free_credits_remaining.strip().startswith("0/")
+        ):
+            next_key = await db.find_next_available_api_key(active_key.id)
+            if next_key is not None:
+                await db.set_active_api_key(next_key.id)
+                logger.info(
+                    "Auto-rotated xAPIverse key %s -> %s (credits 0)",
+                    active_key.label,
+                    next_key.label,
+                )
+        return resp
+    except TeraBoxApiError as exc:
+        await db.record_api_key_usage(active_key.id)
+        if auto_rotate and _looks_like_quota_exhausted(str(exc)):
+            next_key = await db.find_next_available_api_key(active_key.id)
+            if next_key is not None:
+                await db.set_active_api_key(next_key.id)
+                logger.info(
+                    "Auto-rotated xAPIverse key %s -> %s after error: %s",
+                    active_key.label,
+                    next_key.label,
+                    exc,
+                )
+                resp = await fetch_terabox_files(
+                    api_url=api_url,
+                    api_key=next_key.api_key,
+                    terabox_url=terabox_url,
+                )
+                await db.record_api_key_usage(
+                    next_key.id, credits_remaining=resp.free_credits_remaining
+                )
+                return resp
+        raise

@@ -53,6 +53,7 @@ async def _render_keys_view(
     state: AppState,
 ) -> tuple[str, list[list[dict[str, Any]]]]:
     keys = await state.db.list_api_keys()
+    settings = await state.db.get_settings()
     month_label = datetime.now(timezone.utc).strftime("%Y-%m")
 
     if not keys:
@@ -68,9 +69,10 @@ async def _render_keys_view(
         ]
         return text, buttons
 
+    rotate_str = "🟢 ON" if settings.auto_rotate_keys else "⚫ OFF"
     lines = [
         f"🔑 <b>{small_caps('API Keys Manager')} ({month_label})</b>",
-        "<i>Ek time par sirf ek key 🟢 ON reh sakti hai.</i>\n",
+        f"<i>Ek time par 1 key 🟢 ON rehti hai | Auto-Rotate: {rotate_str}</i>\n",
     ]
     buttons: list[list[dict[str, Any]]] = []
 
@@ -90,11 +92,20 @@ async def _render_keys_view(
 
     buttons.append(
         [
-            btn_cb("➕ Add Key", "adm:addkey", style="success"),
+            btn_cb(
+                f"🔁 Auto-Rotate: {'ON' if settings.auto_rotate_keys else 'OFF'}",
+                "adm:keys_autorotate",
+                style="success" if settings.auto_rotate_keys else "danger",
+            ),
             btn_cb("🔄 Refresh", "adm:keys", style="primary"),
         ]
     )
-    buttons.append([btn_cb("⬅️ Back", "adm:home")])
+    buttons.append(
+        [
+            btn_cb("➕ Add Key", "adm:addkey", style="success"),
+            btn_cb("⬅️ Back", "adm:home"),
+        ]
+    )
     return "\n".join(lines), buttons
 
 
@@ -173,6 +184,8 @@ def _render_settings_view(
         f"📏 <b>Free Limit:</b> {settings.free_daily_limit}/day | "
         f"Free Max: {settings.free_max_file_size_mb} MB | Prem Max: {settings.premium_max_file_size_mb} MB\n"
         f"📺 <b>AdsGram Ads:</b> {escape(ads_str)}\n"
+        f"⏱ <b>Stream Cache:</b> {settings.stream_cache_minutes} min "
+        f"({'Always API' if settings.stream_cache_minutes == 0 else 'Smart Cache'})\n"
         f"🗂 <b>Archive Channel:</b> <code>{escape(settings.log_channel_id or 'Not Set')}</code>\n"
         f"⏳ <b>Chat Auto-Delete:</b> {auto_del_str}\n"
         f"📢 <b>Force Join:</b> <code>{escape(fj_str)}</code>\n"
@@ -196,20 +209,50 @@ def _render_settings_view(
         ],
         [
             btn_cb("🗂 Archive Channel", "adm:set_log_channel"),
+            btn_cb("⏱ Stream Cache", "adm:set_cache", style="primary"),
+        ],
+        [
             btn_cb("📢 Force Join Channels", "adm:set_fj"),
-        ],
-        [
             btn_cb("👋 Welcome Message", "adm:set_welcome"),
-            btn_cb("🆘 Support Link", "adm:set_support"),
         ],
         [
+            btn_cb("🆘 Support Link", "adm:set_support"),
             btn_cb(
                 f"🛠 Maintenance: {'ON' if settings.maintenance_mode else 'OFF'}",
                 "adm:toggle_maint",
                 style="danger" if settings.maintenance_mode else "success",
             ),
-            btn_cb("⬅️ Back", "adm:home"),
         ],
+        [btn_cb("⬅️ Back", "adm:home")],
+    ]
+    return text, buttons
+
+
+def _render_cache_view(
+    settings: BotSettings,
+) -> tuple[str, list[list[dict[str, Any]]]]:
+    cur = (
+        "0 min (Har click par fresh API call)"
+        if settings.stream_cache_minutes == 0
+        else f"{settings.stream_cache_minutes} min (Smart cache + auto-refresh on error)"
+    )
+    text = (
+        f"⏱ <b>{small_caps('Stream Link Cache')}</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"Current: <b>{cur}</b>\n\n"
+        "<b>Recommended:</b> 60 min — API credits bachte hain, aur agar koi cached link "
+        "pehle expire ho jaye to player automatically fresh API call karke recover kar leta hai."
+    )
+    buttons = [
+        [
+            btn_cb("0 min (Always API)", "adm:cache:0", style="success" if settings.stream_cache_minutes == 0 else None),
+            btn_cb("30 min", "adm:cache:30", style="success" if settings.stream_cache_minutes == 30 else None),
+        ],
+        [
+            btn_cb("60 min (Best)", "adm:cache:60", style="success" if settings.stream_cache_minutes == 60 else None),
+            btn_cb("120 min", "adm:cache:120", style="success" if settings.stream_cache_minutes == 120 else None),
+        ],
+        [btn_cb("⬅️ Back", "adm:settings")],
     ]
     return text, buttons
 
@@ -924,6 +967,37 @@ def register_admin_handlers(client: Any, state: AppState) -> None:
                 buttons=[[btn_cb("❌ Cancel", "adm:settings", style="danger")]],
             )
             await event.answer()
+            return
+
+        if data == "adm:keys_autorotate":
+            cur = await state.db.get_settings()
+            await state.db.update_settings(auto_rotate_keys=not cur.auto_rotate_keys)
+            text, buttons = await _render_keys_view(state)
+            await state.bot_api.edit_or_send(
+                chat_id, text, message_id=msg_id, buttons=buttons
+            )
+            await event.answer(
+                f"Auto-Rotate {'OFF' if cur.auto_rotate_keys else 'ON'}"
+            )
+            return
+
+        if data == "adm:set_cache":
+            settings = await state.db.get_settings()
+            text, buttons = _render_cache_view(settings)
+            await state.bot_api.edit_or_send(
+                chat_id, text, message_id=msg_id, buttons=buttons
+            )
+            await event.answer()
+            return
+
+        if data.startswith("adm:cache:"):
+            mins = max(0, int(data.split(":")[2]))
+            settings = await state.db.update_settings(stream_cache_minutes=mins)
+            text, buttons = _render_cache_view(settings)
+            await state.bot_api.edit_or_send(
+                chat_id, text, message_id=msg_id, buttons=buttons
+            )
+            await event.answer(f"Stream cache: {mins} min")
             return
 
         if data == "adm:ads_toggle":

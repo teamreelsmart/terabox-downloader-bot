@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -66,6 +67,8 @@ class BotSettings:
     bonus_per_ad: int = 1
     max_bonus_ads_per_day: int = 5
     log_channel_id: str = ""
+    stream_cache_minutes: int = 60
+    auto_rotate_keys: bool = True
 
     @property
     def free_max_file_size_bytes(self) -> int:
@@ -139,6 +142,7 @@ class SavedVideoRecord:
     submitted_by: int
     stream_updated_at: datetime
     created_at: datetime
+    has_thumb: bool = False
 
 
 @dataclass
@@ -221,6 +225,8 @@ class Database:
                     "bonus_per_ad": 1,
                     "max_bonus_ads_per_day": 5,
                     "log_channel_id": default_log_channel_id,
+                    "stream_cache_minutes": 60,
+                    "auto_rotate_keys": True,
                 }
             },
             upsert=True,
@@ -264,6 +270,8 @@ class Database:
             bonus_per_ad=max(1, int(doc.get("bonus_per_ad") or 1)),
             max_bonus_ads_per_day=max(1, int(doc.get("max_bonus_ads_per_day") or 5)),
             log_channel_id=str(doc.get("log_channel_id") or ""),
+            stream_cache_minutes=max(0, int(doc.get("stream_cache_minutes", 60))),
+            auto_rotate_keys=bool(doc.get("auto_rotate_keys", True)),
         )
 
     async def update_settings(self, **fields: Any) -> BotSettings:
@@ -570,6 +578,23 @@ class Database:
 
         await self.db.api_keys.update_one({"_id": key_id}, update_doc)
 
+    async def find_next_available_api_key(
+        self, exclude_key_id: str, month_key: str | None = None
+    ) -> ApiKeyRecord | None:
+        """Find another key with remaining monthly quota (<100 reqs and not 0/...)."""
+        target_month = month_key or _month_str()
+        keys = await self.list_api_keys(target_month)
+        for item in keys:
+            if item.id == exclude_key_id:
+                continue
+            credits = (item.last_credits_remaining or "").strip()
+            if credits.startswith("0/"):
+                continue
+            if item.monthly_requests >= 100:
+                continue
+            return item
+        return None
+
     # ------------------------------------------------------------------
     # Mini App Stream Tokens (TTL auto-cleanup)
     # ------------------------------------------------------------------
@@ -650,6 +675,29 @@ class Database:
             {"$set": {"ad_unlocked": True}},
         )
         return res.matched_count > 0
+
+    async def update_stream_token_urls(
+        self,
+        token: str,
+        *,
+        quality: str,
+        stream_url: str,
+        streams: dict[str, str],
+        subtitle_url: str | None,
+        thumbnail: str | None,
+    ) -> None:
+        await self.db.stream_tokens.update_one(
+            {"_id": token},
+            {
+                "$set": {
+                    "quality": quality,
+                    "stream_url": stream_url,
+                    "streams": streams,
+                    "subtitle_url": subtitle_url,
+                    "thumbnail": thumbnail,
+                }
+            },
+        )
 
     # ------------------------------------------------------------------
     # UPI Payment Requests
@@ -762,6 +810,7 @@ class Database:
             submitted_by=int(doc.get("submitted_by", 0)),
             stream_updated_at=_ensure_utc(doc.get("stream_updated_at")) or _utc_now(),
             created_at=_ensure_utc(doc.get("created_at")) or _utc_now(),
+            has_thumb=bool(doc.get("has_thumb", False)),
         )
 
     async def save_video_entry(
@@ -778,30 +827,35 @@ class Database:
         streams: dict[str, str],
         subtitle_url: str | None,
         submitted_by: int,
+        thumb_bytes: bytes | None = None,
     ) -> SavedVideoRecord:
         video_id = self.make_video_id(terabox_url, name)
         now = _utc_now()
+        set_doc: dict[str, Any] = {
+            "terabox_url": terabox_url,
+            "file_index": file_index,
+            "name": name,
+            "size": int(size),
+            "size_formatted": size_formatted,
+            "quality": quality or "HD",
+            "duration": duration,
+            "thumbnail": thumbnail,
+            "streams": streams,
+            "subtitle_url": subtitle_url,
+            "submitted_by": submitted_by,
+            "stream_updated_at": now,
+            "created_at": now,
+        }
+        if thumb_bytes and len(thumb_bytes) <= 200_000:
+            set_doc["thumb_b64"] = base64.b64encode(thumb_bytes).decode("ascii")
+            set_doc["has_thumb"] = True
+
         doc = await self.db.saved_videos.find_one_and_update(
             {"_id": video_id},
-            {
-                "$set": {
-                    "terabox_url": terabox_url,
-                    "file_index": file_index,
-                    "name": name,
-                    "size": int(size),
-                    "size_formatted": size_formatted,
-                    "quality": quality or "HD",
-                    "duration": duration,
-                    "thumbnail": thumbnail,
-                    "streams": streams,
-                    "subtitle_url": subtitle_url,
-                    "submitted_by": submitted_by,
-                    "stream_updated_at": now,
-                    "created_at": now,
-                }
-            },
+            {"$set": set_doc},
             upsert=True,
             return_document=ReturnDocument.AFTER,
+            projection={"thumb_b64": 0},
         )
         return self._doc_to_saved_video(doc)
 
@@ -813,7 +867,7 @@ class Database:
         total = await self.db.saved_videos.count_documents({})
         skip = (page - 1) * per_page
         cursor = (
-            self.db.saved_videos.find()
+            self.db.saved_videos.find({}, {"thumb_b64": 0})
             .sort([("created_at", -1)])
             .skip(skip)
             .limit(per_page)
@@ -822,8 +876,22 @@ class Database:
         return [self._doc_to_saved_video(d) for d in docs], total
 
     async def get_saved_video(self, video_id: str) -> SavedVideoRecord | None:
-        doc = await self.db.saved_videos.find_one({"_id": video_id})
+        doc = await self.db.saved_videos.find_one(
+            {"_id": video_id}, {"thumb_b64": 0}
+        )
         return self._doc_to_saved_video(doc) if doc else None
+
+    async def get_saved_video_thumb(self, video_id: str) -> bytes | None:
+        doc = await self.db.saved_videos.find_one(
+            {"_id": video_id}, {"thumb_b64": 1}
+        )
+        raw = doc.get("thumb_b64") if doc else None
+        if not raw:
+            return None
+        try:
+            return base64.b64decode(raw)
+        except Exception:
+            return None
 
     async def update_saved_video_streams(
         self,
@@ -832,19 +900,24 @@ class Database:
         streams: dict[str, str],
         thumbnail: str | None,
         subtitle_url: str | None,
+        thumb_bytes: bytes | None = None,
     ) -> SavedVideoRecord | None:
         now = _utc_now()
+        set_doc: dict[str, Any] = {
+            "streams": streams,
+            "thumbnail": thumbnail,
+            "subtitle_url": subtitle_url,
+            "stream_updated_at": now,
+        }
+        if thumb_bytes and len(thumb_bytes) <= 200_000:
+            set_doc["thumb_b64"] = base64.b64encode(thumb_bytes).decode("ascii")
+            set_doc["has_thumb"] = True
+
         doc = await self.db.saved_videos.find_one_and_update(
             {"_id": video_id},
-            {
-                "$set": {
-                    "streams": streams,
-                    "thumbnail": thumbnail,
-                    "subtitle_url": subtitle_url,
-                    "stream_updated_at": now,
-                }
-            },
+            {"$set": set_doc},
             return_document=ReturnDocument.AFTER,
+            projection={"thumb_b64": 0},
         )
         return self._doc_to_saved_video(doc) if doc else None
 

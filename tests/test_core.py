@@ -19,6 +19,7 @@ from bot.progress import format_bytes, format_duration, render_progress_bar
 from bot.qr_payment import build_upi_uri
 from bot.terabox_api import (
     TeraBoxApiError,
+    _looks_like_quota_exhausted,
     extract_terabox_url,
     parse_terabox_response,
     pick_lowest_quality_stream,
@@ -200,6 +201,11 @@ class TestCoreLogic(unittest.TestCase):
         self.assertIn("/miniapp/api/videos", html)
         self.assertIn("/miniapp/api/play-saved", html)
         self.assertIn("Watch More Videos", html)
+
+    def test_quota_exhausted_detection(self) -> None:
+        self.assertTrue(_looks_like_quota_exhausted("HTTP 402: Credits exhausted"))
+        self.assertTrue(_looks_like_quota_exhausted("HTTP 429: Monthly limit reached"))
+        self.assertFalse(_looks_like_quota_exhausted("Invalid TeraBox URL"))
 
 
 if __name__ == "__main__":

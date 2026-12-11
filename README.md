@@ -10,7 +10,8 @@ A feature-rich Telegram bot built with **Telethon (MTProto up to 2 GB uploads)**
 - **Auto-Save Links & Private Archive Channel**: Every submitted TeraBox video link & metadata is saved to MongoDB (`saved_videos`) for the Watch More feed and optionally backed up to a configured Private Channel (`LOG_CHANNEL_ID` or `/admin` → Archive Channel).
 - **AdsGram Rewarded Ads Ready (`/admin` → AdsGram Settings)**: Supports `sad.min.js` Rewarded Video ads with Telegram `initData` HMAC-SHA256 backend verification, bonus download credits (`+1` download/ad), ad-gated lowest-quality stream unlock, and live `blockId` / `debug` mode toggle from `/admin`.
 - **2 GB Uploads & Streamable Videos**: Downloads TeraBox files to ephemeral storage with live progress bars, prepares `+faststart` MP4 & JPEG thumbnails via `ffmpeg`/`ffprobe`, and always auto-deletes temporary server files.
-- **xAPIverse Multi-API-Key Manager** (`/admin`): Add multiple `xAPIverse-Key` accounts, view monthly (`YYYY-MM`) request counts and `free_credits_remaining`, and keep **1 key ON** at a time.
+- **xAPIverse Multi-API-Key Manager + Auto-Rotate** (`/admin`): Add multiple `xAPIverse-Key` accounts, view monthly (`YYYY-MM`) request counts and `free_credits_remaining`, keep **1 key ON** at a time, and optionally **auto-rotate** to the next key when credits run out.
+- **Permanent Thumbnails & Auto-Refresh Streams**: Saves compressed JPEG thumbnails to MongoDB (`/miniapp/thumb/<id>`), caches streams via `/admin` **Stream Cache** (`0` = always API, `30`/`60`/`120` min smart cache), and auto-refreshes expired stream links mid-playback.
 - **Live Admin Customization (`/admin` → Customize Bot)**:
   - Global **File Caption** (`{file_name}`, `{size}`, `{quality}`, `{duration}`, `{bot_username}`)
   - **Telegram Chat Auto-Delete Timer** (`OFF`, `1m`, `5m`, `15m`, `30m`, `1h`, or custom seconds)

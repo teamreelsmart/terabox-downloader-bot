@@ -38,7 +38,7 @@ from bot.terabox_api import (
     TeraBoxApiError,
     TeraBoxFile,
     extract_terabox_url,
-    fetch_terabox_files,
+    fetch_terabox_with_rotation,
     pick_lowest_quality_stream,
     sort_stream_qualities,
 )
@@ -315,6 +315,15 @@ async def _build_limit_reached_response(
     return text, buttons
 
 
+async def _fetch_thumb_jpeg(url: str | None) -> bytes | None:
+    if not url:
+        return None
+    raw_thumb = await fetch_bytes(url)
+    if not raw_thumb:
+        return None
+    return await convert_image_to_jpeg_bytes(raw_thumb)
+
+
 async def _archive_video_to_channel(
     state: AppState,
     log_channel_id: str,
@@ -322,6 +331,7 @@ async def _archive_video_to_channel(
     terabox_url: str,
     tb_file: TeraBoxFile,
     submitted_by: int,
+    thumb_jpg: bytes | None = None,
 ) -> None:
     """Best-effort backup of submitted video link & metadata to a private channel."""
     if not log_channel_id:
@@ -341,11 +351,8 @@ async def _archive_video_to_channel(
             f"👤 <b>User ID:</b> <code>{submitted_by}</code>\n"
             f"🔗 <b>Link:</b> {escape(terabox_url)}"
         )
-        thumb_jpg: bytes | None = None
-        if tb_file.thumbnail:
-            raw_thumb = await fetch_bytes(tb_file.thumbnail)
-            if raw_thumb:
-                thumb_jpg = await convert_image_to_jpeg_bytes(raw_thumb)
+        if thumb_jpg is None:
+            thumb_jpg = await _fetch_thumb_jpeg(tb_file.thumbnail)
         if thumb_jpg:
             await state.bot_api.send_photo(
                 chat_id=target_chat,
@@ -371,6 +378,7 @@ async def _send_file_preview(
     terabox_url: str = "",
     replace_message_id: int | None = None,
     show_back_to_folder: bool = False,
+    pre_fetched_thumb: bytes | None = None,
 ) -> None:
     """Send rich file preview (thumbnail + details + Download / Mini App buttons)."""
     lang = user.language
@@ -489,11 +497,7 @@ async def _send_file_preview(
         buttons.append([btn_cb(t(lang, "btn_back_folder"), f"dl:page:{token}:0")])
 
     # Fetch thumbnail & convert .webp -> .jpg if available
-    thumb_jpg: bytes | None = None
-    if tb_file.thumbnail:
-        raw_thumb = await fetch_bytes(tb_file.thumbnail)
-        if raw_thumb:
-            thumb_jpg = await convert_image_to_jpeg_bytes(raw_thumb)
+    thumb_jpg = pre_fetched_thumb if pre_fetched_thumb is not None else await _fetch_thumb_jpeg(tb_file.thumbnail)
 
     if thumb_jpg:
         sent_id = await state.bot_api.send_photo(
@@ -840,14 +844,11 @@ def register_user_handlers(client: Any, state: AppState) -> None:
                         reply_to_message_id=event.id,
                     )
                     try:
-                        tb_resp = await fetch_terabox_files(
-                            api_url=state.config.xapiverse_api_url,
-                            api_key=active_key.api_key,
-                            terabox_url=saved.terabox_url,
-                        )
-                        await state.db.record_api_key_usage(
-                            active_key.id,
-                            credits_remaining=tb_resp.free_credits_remaining,
+                        tb_resp = await fetch_terabox_with_rotation(
+                            state.db,
+                            state.config.xapiverse_api_url,
+                            saved.terabox_url,
+                            auto_rotate=settings.auto_rotate_keys,
                         )
                         if tb_resp.files:
                             matched_idx = next(
@@ -1429,13 +1430,13 @@ def register_user_handlers(client: Any, state: AppState) -> None:
             return
 
         try:
-            tb_resp = await fetch_terabox_files(
-                api_url=state.config.xapiverse_api_url,
-                api_key=active_key.api_key,
-                terabox_url=tb_url,
+            tb_resp = await fetch_terabox_with_rotation(
+                state.db,
+                state.config.xapiverse_api_url,
+                tb_url,
+                auto_rotate=settings.auto_rotate_keys,
             )
         except TeraBoxApiError as exc:
-            await state.db.record_api_key_usage(active_key.id)
             await state.bot_api.edit_or_send(
                 event.chat_id,
                 f"❌ <b>API Error</b>\n<code>{escape(str(exc))}</code>",
@@ -1451,10 +1452,6 @@ def register_user_handlers(client: Any, state: AppState) -> None:
             )
             return
 
-        await state.db.record_api_key_usage(
-            active_key.id, credits_remaining=tb_resp.free_credits_remaining
-        )
-
         if not tb_resp.files:
             await state.bot_api.edit_or_send(
                 event.chat_id, t(lang, "no_files_found"), message_id=status_msg_id
@@ -1468,9 +1465,13 @@ def register_user_handlers(client: Any, state: AppState) -> None:
         )
         state.pending_batches[token] = batch
 
-        # Save all video items to MongoDB catalog (for Watch More) + optional private channel archive
+        # Save all video items with permanent JPEG thumbnail + optional archive channel backup
+        first_thumb_jpg: bytes | None = None
         for f_idx, f_item in enumerate(tb_resp.files):
             if f_item.file_type == "video" or is_video_file(Path(f_item.name), f_item.file_type):
+                thumb_jpg = await _fetch_thumb_jpeg(f_item.thumbnail)
+                if f_idx == 0:
+                    first_thumb_jpg = thumb_jpg
                 saved_rec = await state.db.save_video_entry(
                     terabox_url=tb_url,
                     file_index=f_idx,
@@ -1483,6 +1484,7 @@ def register_user_handlers(client: Any, state: AppState) -> None:
                     streams=f_item.fast_stream_url,
                     subtitle_url=f_item.subtitle_url,
                     submitted_by=event.sender_id,
+                    thumb_bytes=thumb_jpg,
                 )
                 if settings.log_channel_id:
                     asyncio.create_task(
@@ -1493,6 +1495,7 @@ def register_user_handlers(client: Any, state: AppState) -> None:
                             tb_url,
                             f_item,
                             event.sender_id,
+                            thumb_jpg=thumb_jpg,
                         )
                     )
 
@@ -1509,6 +1512,7 @@ def register_user_handlers(client: Any, state: AppState) -> None:
                 terabox_url=tb_url,
                 replace_message_id=status_msg_id,
                 show_back_to_folder=False,
+                pre_fetched_thumb=first_thumb_jpg,
             )
             return
 
